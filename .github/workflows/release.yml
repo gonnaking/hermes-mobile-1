@@ -86,7 +86,7 @@ jobs:
 
       - name: Require certificate trust anchor
         env:
-          RELEASE_CERTIFICATE_SHA256: ${{ vars.RELEASE_CERTIFICATE_SHA256 }}
+          RELEASE_CERTIFICATE_SHA256: ${{ secrets.RELEASE_CERTIFICATE_SHA256 }}
         run: |
           set -euo pipefail
           CERT="${RELEASE_CERTIFICATE_SHA256//:/}"
@@ -151,7 +151,7 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
           CODE: ${{ steps.version.outputs.code }}
-          RELEASE_CERTIFICATE_SHA256: ${{ vars.RELEASE_CERTIFICATE_SHA256 }}
+          RELEASE_CERTIFICATE_SHA256: ${{ secrets.RELEASE_CERTIFICATE_SHA256 }}
         run: |
           set -euo pipefail
           BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
