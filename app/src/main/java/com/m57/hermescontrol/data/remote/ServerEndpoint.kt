@@ -78,7 +78,7 @@ class ServerEndpoint private constructor(
             baseUrl.port == other.port
 
     companion object {
-        const val DEFAULT_BASE_URL = "https://127.0.0.1:9119/"
+        const val DEFAULT_BASE_URL = "https://dash.kingwangziyong.eu.org/"
         const val CLEARTEXT_WARNING =
             "Cleartext HTTP exposes credentials and messages. " +
                 "Use HTTPS unless this is a trusted development network."
