@@ -18,16 +18,15 @@ permissions:
   contents: read
 
 jobs:
-  build-release:
-    name: Build and Verify Release APK
+  sign-release:
+    name: Promote and Sign Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: read
     outputs:
       tag: ${{ steps.version.outputs.tag }}
-      version: ${{ steps.version.outputs.version }}
-      code: ${{ steps.version.outputs.code }}
       prerelease: ${{ steps.version.outputs.prerelease }}
       sha: ${{ steps.source.outputs.sha }}
     steps:
@@ -40,31 +39,7 @@ jobs:
         id: version
         env:
           SELECTED_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="$SELECTED_TAG"
-          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo 'Invalid release tag' >&2
-            exit 1
-          fi
-          VERSION="${TAG#v}"
-          BASE_VERSION="${VERSION%%-*}"
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VERSION"
-          # Keep SemVer versionCode within Android's supported range.
-          if (( ${#MAJOR} > 6 || ${#MINOR} > 2 || ${#PATCH} > 2 )); then
-            echo 'Version components exceed versionCode limits' >&2
-            exit 1
-          fi
-          CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
-          if (( CODE < 1 || CODE > 2100000000 )); then
-            echo 'Invalid Android versionCode' >&2
-            exit 1
-          fi
-          PRERELEASE=false
-          if [[ "$VERSION" == *-* ]]; then PRERELEASE=true; fi
-          printf 'tag=%s\nversion=%s\ncode=%s\nprerelease=%s\n' \
-            "$TAG" "$VERSION" "$CODE" "$PRERELEASE" >> "$GITHUB_OUTPUT"
+        run: python3 .github/scripts/release_version.py "$SELECTED_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Resolve release source on main
         id: source
@@ -83,6 +58,50 @@ jobs:
           git merge-base --is-ancestor "$SHA" refs/remotes/origin/main
           git checkout --detach "$SHA"
           printf 'sha=%s\n' "$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Find candidate for the exact tagged main commit
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$(cat release-version.txt)" == "$VERSION" ]] || {
+            echo 'Tag does not match release-version.txt at the tagged commit' >&2; exit 1;
+          }
+          RUN=$(gh api --method GET "repos/$GH_REPO/actions/workflows/android-main-smoke.yml/runs" \
+            -f branch=main -f event=push -f status=success -f head_sha="$SOURCE_SHA" -F per_page=1 \
+            | jq -r --arg sha "$SOURCE_SHA" --arg repo "$GH_REPO" '
+                .workflow_runs[] | select(.head_sha == $sha and .head_branch == "main"
+                  and .event == "push" and .conclusion == "success" and .head_repository.full_name == $repo)
+                | [.id, .run_attempt] | @tsv')
+          if ! IFS=$'\t' read -r RUN_ID ATTEMPT <<< "$RUN" \
+            || [[ ! "$RUN_ID" =~ ^[0-9]+$ || ! "$ATTEMPT" =~ ^[0-9]+$ ]]; then
+            echo "No successful main candidate run for $SOURCE_SHA. Wait for Android Main Smoke or rerun it, then retry this release." >&2
+            exit 1
+          fi
+          ARTIFACT_NAME="hermes-mobile-release-candidate-$ATTEMPT"
+          ARTIFACT_ID=$(gh api --method GET "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts" \
+            -f name="$ARTIFACT_NAME" \
+            | jq -r --arg name "$ARTIFACT_NAME" '
+                .artifacts[] | select(.name == $name and .expired == false) | .id')
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || {
+            echo "Release candidate is missing or expired. Rerun Android Main Smoke run $RUN_ID, then retry this release." >&2
+            exit 1
+          }
+          printf 'run-id=%s\nartifact-id=%s\n' "$RUN_ID" "$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+          echo "Promoting artifact $ARTIFACT_ID from main run $RUN_ID (attempt $ATTEMPT, $SOURCE_SHA)"
+
+      - name: Download the verified main candidate
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.candidate.outputs.run-id }}
+          artifact-ids: ${{ steps.candidate.outputs.artifact-id }}
+          path: candidate
+          digest-mismatch: error
 
       - name: Require certificate trust anchor
         env:
@@ -134,9 +153,7 @@ jobs:
           RELEASE_CERTIFICATE_SHA256: C3053ABF8D6F71FEA74C0F2C9AE7DC693A6A08E3FA8B1A09C3763A52495F49F0
         run: |
           set -euo pipefail
-          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-          mkdir -p release
-          cp app/build/outputs/apk/release/app-release.apk "release/hermes-mobile-$TAG.apk"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/37.0.0"
           python3 .github/scripts/verify_release_apk.py \
             --apk "release/hermes-mobile-$TAG.apk" \
             --certificate "$RELEASE_CERTIFICATE_SHA256" \
@@ -155,7 +172,7 @@ jobs:
 
   publish:
     name: Attest and Publish Release
-    needs: build-release
+    needs: sign-release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -177,7 +194,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.build-release.outputs.tag }}
+          TAG: ${{ needs.sign-release.outputs.tag }}
         run: |
           set -euo pipefail
           # Only a confirmed 404 permits creation. Authentication/network errors fail closed.
@@ -199,9 +216,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.build-release.outputs.tag }}
-          PRERELEASE: ${{ needs.build-release.outputs.prerelease }}
-          SOURCE_SHA: ${{ needs.build-release.outputs.sha }}
+          TAG: ${{ needs.sign-release.outputs.tag }}
+          PRERELEASE: ${{ needs.sign-release.outputs.prerelease }}
+          SOURCE_SHA: ${{ needs.sign-release.outputs.sha }}
         run: |
           set -euo pipefail
           FLAGS=()

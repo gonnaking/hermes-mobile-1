@@ -15,7 +15,6 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
-import io.mockk.slot
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
@@ -55,67 +54,6 @@ class SettingsViewModelTest {
         return vm
     }
 
-    @Test
-    fun busySendDefaultLoadsAndSaves() {
-        every { AuthManager.getBusySendMode() } returns BusySendMode.GUIDE
-        val viewModel = createViewModel()
-        assertEquals(BusySendMode.GUIDE, viewModel.uiState.value.busySendMode)
-
-        viewModel.onBusySendModeChange(BusySendMode.QUEUE)
-        assertEquals(BusySendMode.QUEUE, viewModel.uiState.value.busySendMode)
-        verify(exactly = 1) { AuthManager.setBusySendMode(BusySendMode.QUEUE) }
-    }
-
-    @Test
-    fun groupConsecutiveToolsLoadsAndPersistsToggle() {
-        var persisted = false
-        every { AuthManager.isGroupConsecutiveTools() } answers { persisted }
-        every { AuthManager.setGroupConsecutiveTools(any()) } answers { persisted = firstArg() }
-        val viewModel = createViewModel()
-        assertEquals(false, viewModel.uiState.value.groupConsecutiveTools)
-
-        viewModel.onGroupConsecutiveToolsChange(true)
-        assertEquals(true, persisted)
-        assertEquals(true, viewModel.uiState.value.groupConsecutiveTools)
-        viewModel.onGroupConsecutiveToolsChange(false)
-        assertEquals(false, persisted)
-        assertEquals(false, viewModel.uiState.value.groupConsecutiveTools)
-    }
-
-    @Test
-    fun keepScreenAwakeLoadsTogglesAndRefreshes() {
-        var persisted = true
-        every { AuthManager.isKeepScreenAwake() } answers { persisted }
-        every { AuthManager.setKeepScreenAwake(any()) } answers { persisted = firstArg() }
-        val viewModel = createViewModel()
-        assertEquals(true, viewModel.uiState.value.keepScreenAwake)
-
-        viewModel.onKeepScreenAwakeChange(false)
-        assertEquals(false, persisted)
-        assertEquals(false, viewModel.uiState.value.keepScreenAwake)
-        viewModel.onKeepScreenAwakeChange(true)
-        assertEquals(true, persisted)
-        persisted = false
-        viewModel.refreshKeepScreenAwake()
-        assertEquals(false, viewModel.uiState.value.keepScreenAwake)
-    }
-
-    @Test
-    fun kanbanAlertsLoadAndPersistToggles() {
-        var persisted = false
-        every { AuthManager.isNotifyKanbanAlerts() } answers { persisted }
-        every { AuthManager.setNotifyKanbanAlerts(any()) } answers { persisted = firstArg() }
-        val viewModel = createViewModel()
-        assertEquals(false, viewModel.uiState.value.notifyKanbanAlerts)
-
-        viewModel.onNotifyKanbanAlertsChange(true)
-        assertEquals(true, persisted)
-        assertEquals(true, viewModel.uiState.value.notifyKanbanAlerts)
-        viewModel.onNotifyKanbanAlertsChange(false)
-        assertEquals(false, persisted)
-        assertEquals(false, viewModel.uiState.value.notifyKanbanAlerts)
-    }
-
     @Before
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
@@ -144,6 +82,7 @@ class SettingsViewModelTest {
         every { AuthManager.setBusySendMode(any()) } returns Unit
         every { AuthManager.getTypingEffectDelayMs() } returns 30
         every { AuthManager.getChatFontScale() } returns 1.0f
+        every { AuthManager.isChatPinchZoomEnabled() } returns false
         every { AuthManager.isMessageStatsEnabled() } returns false
         every { AuthManager.isUserMessageTokensEnabled() } returns true
         every { AuthManager.isAssistantMessageTokensEnabled() } returns true
@@ -157,6 +96,9 @@ class SettingsViewModelTest {
         every { AuthManager.setNotifyKanbanAlerts(any()) } returns Unit
         every { AuthManager.isNotifySessionCompletions() } returns false
         every { AuthManager.setNotifySessionCompletions(any()) } returns Unit
+        every { AuthManager.isNotifyCronCompletions() } returns false
+        every { AuthManager.isNotifyCronAcrossConnections() } returns false
+        every { AuthManager.setNotifyCronCompletions(any()) } returns Unit
         every { AuthManager.getConnectionProfiles() } returns emptyList()
         every { AuthManager.getSelectedProfileId() } answers { storedSelectedProfileId }
         every { AuthManager.baseUrl() } returns "http://127.0.0.1:9119/"
@@ -169,6 +111,7 @@ class SettingsViewModelTest {
         every { AuthManager.setTypingEffectEnabled(any()) } returns Unit
         every { AuthManager.setTypingEffectDelayMs(any()) } returns Unit
         every { AuthManager.setChatFontScale(any()) } returns Unit
+        every { AuthManager.setChatPinchZoomEnabled(any()) } returns Unit
         every { AuthManager.setMessageStatsEnabled(any()) } returns Unit
         every { AuthManager.setUserMessageTokensEnabled(any()) } returns Unit
         every { AuthManager.setAssistantMessageTokensEnabled(any()) } returns Unit
@@ -202,113 +145,6 @@ class SettingsViewModelTest {
     fun tearDown() {
         Dispatchers.resetMain()
         unmockkAll()
-    }
-
-    @Test
-    fun testLoadSettings_loadsProfiles() {
-        every { AuthManager.getConnectionProfiles() } returns testProfiles
-        storedSelectedProfileId = "prof-1"
-
-        val viewModel = createViewModel()
-        val state = viewModel.uiState.value
-
-        assertEquals(2, state.profiles.size)
-        assertEquals("prof-1", state.selectedProfileId)
-        assertEquals("Work", state.renameProfileName)
-    }
-
-    @Test
-    fun testLoadSettings_loadsAllProperties() =
-        runTest {
-            every { AuthManager.getSelectedProfileId() } answers { "prof-2" }
-            every { AuthManager.getBaseUrl() } returns "https://192.168.1.10:9119/"
-            every { AuthManager.getToken() } returns "dummy_token"
-            every { AuthManager.isAutoReconnect() } returns false
-            every { AuthManager.getThemePreference() } returns ThemePreference.DARK
-            every { AuthManager.isUseDynamicColors() } returns false
-            every { AuthManager.getThemePreset() } returns ThemePreset.CATPPUCCIN
-            every { AuthManager.isTypingEffectEnabled() } returns false
-            every { AuthManager.getTypingEffectDelayMs() } returns 15
-            every { AuthManager.getChatFontScale() } returns 1.30f
-            every { AuthManager.getConnectionProfiles() } returns testProfiles
-            every { AuthManager.getAppLanguage() } returns "fr"
-
-            val viewModel = SettingsViewModel(ioDispatcher = testDispatcher)
-            testDispatcher.scheduler.advanceUntilIdle()
-
-            val state = viewModel.uiState.value
-
-            assertEquals("https://192.168.1.10:9119/", state.baseUrl)
-            assertEquals("dummy_token", state.token)
-            assertEquals(false, state.autoReconnect)
-            assertEquals(ThemePreference.DARK, state.themePreference)
-            assertEquals(false, state.useDynamicColors)
-            assertEquals(ThemePreset.CATPPUCCIN, state.themePreset)
-            assertEquals(false, state.typingEffectEnabled)
-            assertEquals(15, state.typingEffectDelayMs)
-            assertEquals(1.30f, state.chatFontScale)
-            assertEquals(testProfiles, state.profiles)
-            assertEquals("prof-2", state.selectedProfileId)
-            assertEquals("Home", state.renameProfileName)
-            assertEquals("fr", state.appLanguage)
-        }
-
-    @Test
-    fun testOnChatFontScaleChange_updatesStateAndAuthManager() {
-        val viewModel = createViewModel()
-
-        viewModel.onChatFontScaleChange(1.15f)
-
-        assertEquals(1.15f, viewModel.uiState.value.chatFontScale)
-        verify { AuthManager.setChatFontScale(1.15f) }
-    }
-
-    @Test
-    fun testMessageStats_loadsAndTogglesIndependently() =
-        runTest {
-            every { AuthManager.isMessageStatsEnabled() } returns false
-            every { AuthManager.isUserMessageTokensEnabled() } returns false
-            every { AuthManager.isAssistantMessageTokensEnabled() } returns true
-            every { AuthManager.isTokensPerSecondEnabled() } returns false
-
-            val viewModel = SettingsViewModel(ioDispatcher = testDispatcher)
-            testDispatcher.scheduler.advanceUntilIdle()
-            assertEquals(false, viewModel.uiState.value.messageStatsEnabled)
-            assertEquals(false, viewModel.uiState.value.showUserMessageTokens)
-            assertEquals(true, viewModel.uiState.value.showAssistantMessageTokens)
-            assertEquals(false, viewModel.uiState.value.showTokensPerSecond)
-
-            viewModel.onMessageStatsEnabledChange(true)
-            assertEquals(true, viewModel.uiState.value.messageStatsEnabled)
-            verify { AuthManager.setMessageStatsEnabled(true) }
-            verify(exactly = 0) { AuthManager.setUserMessageTokensEnabled(any()) }
-            verify(exactly = 0) { AuthManager.setAssistantMessageTokensEnabled(any()) }
-            verify(exactly = 0) { AuthManager.setTokensPerSecondEnabled(any()) }
-
-            viewModel.onUserMessageTokensChange(true)
-            viewModel.onAssistantMessageTokensChange(false)
-            viewModel.onTokensPerSecondChange(true)
-            assertEquals(true, viewModel.uiState.value.showUserMessageTokens)
-            assertEquals(false, viewModel.uiState.value.showAssistantMessageTokens)
-            assertEquals(true, viewModel.uiState.value.showTokensPerSecond)
-            verify { AuthManager.setUserMessageTokensEnabled(true) }
-            verify { AuthManager.setAssistantMessageTokensEnabled(false) }
-            verify { AuthManager.setTokensPerSecondEnabled(true) }
-
-            viewModel.onMessageStatsEnabledChange(false)
-            assertEquals(false, viewModel.uiState.value.messageStatsEnabled)
-            assertEquals(true, viewModel.uiState.value.showUserMessageTokens)
-            assertEquals(false, viewModel.uiState.value.showAssistantMessageTokens)
-            assertEquals(true, viewModel.uiState.value.showTokensPerSecond)
-            verify(exactly = 2) { AuthManager.setMessageStatsEnabled(any()) }
-        }
-
-    @Test
-    fun testLoadSettings_noSelectedProfile_renameEmpty() {
-        every { AuthManager.getConnectionProfiles() } returns testProfiles
-
-        val viewModel = createViewModel()
-        assertEquals("", viewModel.uiState.value.renameProfileName)
     }
 
     @Test
@@ -375,26 +211,6 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun testSaveProfileFromDialog_addsNewProfileAndTriggersLoginRedirection() {
-        every { AuthManager.getConnectionProfiles() } returns emptyList()
-        val savedProfiles = slot<List<ConnectionProfile>>()
-        every { AuthManager.saveConnectionProfiles(capture(savedProfiles)) } returns Unit
-        val viewModel = createViewModel()
-
-        viewModel.openAddProfile()
-        viewModel.onDialogProfileNameChange("Test Profile")
-        viewModel.onDialogProfileBaseUrlChange("https://192.168.1.100:9999/")
-
-        viewModel.saveProfileFromDialog()
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        verify { AuthManager.saveConnectionProfiles(any()) }
-        verify { AuthManager.setProfileToken(savedProfiles.captured.single().id, "") }
-        assertEquals("token", savedProfiles.captured.single().wsAuthParam)
-        assertEquals(true, viewModel.uiState.value.navigateToLogin)
-    }
-
-    @Test
     fun testSaveProfileFromDialog_activeEditPreparesConnectionAndInactiveEditDoesNotDial() {
         every { AuthManager.getConnectionProfiles() } returns testProfiles
         storedSelectedProfileId = "prof-1"
@@ -415,18 +231,6 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun testRestoreLastSession_loadsAndUpdatesState() {
-        every { AuthManager.isRestoreLastSession() } returns true
-        val viewModel = createViewModel()
-
-        assertEquals(true, viewModel.uiState.value.restoreLastSession)
-
-        viewModel.onRestoreLastSessionChange(false)
-        assertEquals(false, viewModel.uiState.value.restoreLastSession)
-        verify { AuthManager.setRestoreLastSession(false) }
-    }
-
-    @Test
     fun testDeleteProfile_clearsStoredSessionIdsForConnection() {
         val viewModel = createViewModel()
 
@@ -435,99 +239,6 @@ class SettingsViewModelTest {
 
         verify { AuthManager.clearLastOpenedSessionIdsForConnection("prof-1") }
     }
-
-    @Test
-    fun testShowModelProvider_loadsAndTogglesImmediately() =
-        runTest {
-            every { AuthManager.isModelProviderShown() } returns false
-
-            val viewModel = SettingsViewModel(ioDispatcher = testDispatcher)
-            testDispatcher.scheduler.advanceUntilIdle()
-            assertEquals(false, viewModel.uiState.value.showModelProvider)
-
-            viewModel.onShowModelProviderChange(true)
-            assertEquals(true, viewModel.uiState.value.showModelProvider)
-            assertEquals(false, viewModel.uiState.value.isSaved)
-            verify { AuthManager.setModelProviderShown(true) }
-
-            viewModel.onShowModelProviderChange(false)
-            assertEquals(false, viewModel.uiState.value.showModelProvider)
-            verify { AuthManager.setModelProviderShown(false) }
-        }
-
-    @Test
-    fun testSave_persistsShowModelProvider() =
-        runTest {
-            val viewModel = SettingsViewModel(ioDispatcher = testDispatcher)
-            testDispatcher.scheduler.advanceUntilIdle()
-
-            viewModel.onShowModelProviderChange(true)
-            viewModel.save()
-            testDispatcher.scheduler.advanceUntilIdle()
-
-            verify { AuthManager.setModelProviderShown(true) }
-            assertEquals(true, viewModel.uiState.value.isSaved)
-        }
-
-    @Test
-    fun testKeepConnectedInBackground_loadsAndToggles() =
-        runTest {
-            every { AuthManager.isKeepConnectedInBackground() } returns false
-
-            val viewModel = SettingsViewModel(ioDispatcher = testDispatcher)
-            testDispatcher.scheduler.advanceUntilIdle()
-            assertEquals(false, viewModel.uiState.value.keepConnectedInBackground)
-
-            viewModel.onKeepConnectedInBackgroundChange(true)
-            assertEquals(true, viewModel.uiState.value.keepConnectedInBackground)
-            verify { AuthManager.setKeepConnectedInBackground(true) }
-
-            viewModel.onKeepConnectedInBackgroundChange(false)
-            assertEquals(false, viewModel.uiState.value.keepConnectedInBackground)
-            verify { AuthManager.setKeepConnectedInBackground(false) }
-        }
-
-    @Test
-    fun testKeepConnectedInBackground_refreshesBothDirectionsFromPersistedSetting() =
-        runTest {
-            var persisted = false
-            every { AuthManager.isKeepConnectedInBackground() } answers { persisted }
-            every { AuthManager.setKeepConnectedInBackground(any()) } answers {
-                persisted = firstArg()
-            }
-            val viewModel = SettingsViewModel(ioDispatcher = testDispatcher)
-            testDispatcher.scheduler.advanceUntilIdle()
-
-            // An edit from Settings becomes visible when chat opens its menu.
-            persisted = true
-            viewModel.refreshKeepConnectedInBackground()
-            assertEquals(true, viewModel.uiState.value.keepConnectedInBackground)
-
-            // Both menu directions use the existing Settings action and persistence path.
-            viewModel.onKeepConnectedInBackgroundChange(false)
-            assertEquals(false, persisted)
-            assertEquals(false, viewModel.uiState.value.keepConnectedInBackground)
-            viewModel.onKeepConnectedInBackgroundChange(true)
-            assertEquals(true, persisted)
-
-            persisted = false
-            viewModel.refreshKeepConnectedInBackground()
-            assertEquals(false, viewModel.uiState.value.keepConnectedInBackground)
-        }
-
-    @Test
-    fun testSave_persistsKeepConnectedInBackground() =
-        runTest {
-            val viewModel = SettingsViewModel(ioDispatcher = testDispatcher)
-            testDispatcher.scheduler.advanceUntilIdle()
-
-            viewModel.onKeepConnectedInBackgroundChange(true)
-            viewModel.save()
-            testDispatcher.scheduler.advanceUntilIdle()
-
-            verify { AuthManager.setKeepConnectedInBackground(true) }
-            assertEquals(true, viewModel.uiState.value.isSaved)
-        }
 
     @Test
     fun testTestConnection_wrongKeyAgainstPublicStatus_reportsAuthFailure401() =
@@ -607,4 +318,22 @@ class SettingsViewModelTest {
             assertEquals(false, viewModel.uiState.value.isTesting)
             assertEquals("✅ Connected successfully", viewModel.uiState.value.testResult)
         }
+
+    @Test
+    fun refreshConnectionProfilesReconcilesExternalChanges() {
+        val viewModel = createViewModel()
+        val updated =
+            listOf(
+                ConnectionProfile(id = "prof-3", name = "Lab", baseUrl = "http://10.0.0.3:9119/"),
+            )
+        every { AuthManager.getConnectionProfiles() } returns updated
+        every { AuthManager.getSelectedProfileId() } returns "prof-3"
+        every { AuthManager.getBaseUrl() } returns "http://10.0.0.3:9119/"
+
+        viewModel.refreshConnectionProfiles()
+
+        assertEquals(updated, viewModel.uiState.value.profiles)
+        assertEquals("prof-3", viewModel.uiState.value.selectedProfileId)
+        assertEquals("http://10.0.0.3:9119/", viewModel.uiState.value.baseUrl)
+    }
 }

@@ -16,10 +16,10 @@ Flag conflicts between requirements and implementation instead of silently diver
 dashboard's REST API and WebSocket TUI Gateway (JSON-RPC 2.0) over a trusted LAN.
 
 - **Package:** `com.m57.hermescontrol`
-- **Min SDK 26 / Target SDK 37 / Compile SDK 37**
+- **Min SDK 26 / Target SDK 37 / Compile SDK 37.1**
 - **Kotlin and KSP:** versions are pinned in [`gradle/libs.versions.toml`](gradle/libs.versions.toml). KSP uses standalone versioning, NOT `kotlinVersion-kspVersion`.
 - **Jetpack Compose**, Room, Navigation3, OkHttp WebSocket, Retrofit, Kotlinx Serialization. See the version catalog and [`app/build.gradle.kts`](app/build.gradle.kts) for versions and dependency scopes.
-- **Auth:** `EncryptedSharedPreferences` (AES256-GCM); connection/authentication flows are documented in [README.md](README.md#authentication). Trace the active REST and WebSocket auth paths before changing them.
+- **Auth:** `EncryptedSharedPreferences` (AES256-GCM); connection/authentication flows are documented in the [wiki](https://github.com/Hy4ri/hermes-mobile/wiki/Connecting-to-Hermes). Trace the active REST and WebSocket auth paths before changing them.
 
 ## Build & Test Commands
 
@@ -45,27 +45,50 @@ chmod +x ktlint
 
 **No SDK? CI handles everything** — push small and watch the checks below.
 
-### CI pipeline (`.github/workflows/android.yml`)
+### Nix dev shell & Compose preview rendering
 
-| Job                  | Purpose                                                                                                                            |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `ktlint`             | ktlint 1.8.0 style check + `checkColorLiterals` (hardcoded Color guard, issue #622)                                                |
-| `android-lint`       | Android Lint                                                                                                                       |
-| `unit-tests`         | JUnit                                                                                                                              |
-| `build`              | assembleDebug (gated by the 3 above)                                                                                               |
-| `release-compile`    | compileReleaseKotlin — catches release-variant compilation issues (e.g. debugImplementation-scoped deps referenced in main source) |
-| `instrumented-tests` | Compose UI tests on Android emulator (API 34 ATD)                                                                                  |
-| `ci-summary`         | Aggregator (`if: always()`) — branch protection gates on THIS check                                                                |
+`flake.nix` provides JDK 21, Android SDK 37.1, `ktlint`, and `android-cli` (on `x86_64-linux` and `aarch64-darwin`) via `nix develop -c ...`. On Linux/NixOS, the flake wraps `android` with the X11 libraries required by the preview renderer.
 
-Also: There is a separate workflow `merge-conflict-detector.yml` that auto-labels PRs with `has-conflicts`.
+To verify stateless `@Preview` composables headless before testing on a device:
 
-Every Gradle job validates `gradle-wrapper.jar` and uses the remote build cache
-(`GRADLE_ENCRYPTED_KEY` secret). `concurrency.cancel-in-progress: true`.
+```bash
+nix develop -c android --no-metrics preview list app
+nix develop -c android --no-metrics preview render app \
+  --fqn=com.m57.hermescontrol.ui.<pkg>.<File>Kt.<PreviewFn> \
+  --component-tree -o /tmp/hm-preview-out
+```
+
+- `app` is mandatory and `render` requires at least one `--fqn` from `preview list`.
+- `--component-tree` writes a JSON tree (bounds, source locations, semantics, modifiers) alongside the PNG.
+- Preview renders inspect layout/theme/fontScale only — they do not replace device or emulator verification.
+
+### CI by event
+
+- **PR** (`.github/workflows/android.yml`): branch protection requires **CI Summary**.
+  A docs-only PR skips Android work, but the template still applies to outside contributors.
+  App and build changes run ktlint, the color guard, Android Lint, the full JVM and API 34
+  emulator suites, release compilation, and a debug APK build. The APK can build even if
+  the template fails. Workflow and automation changes run the offline tooling tests,
+  including release-verifier tests. A required job that unexpectedly skips fails the
+  summary. Manual dispatch runs the full suite under a separate **Manual CI Summary**.
+- **Push to main** (`.github/workflows/android-main-smoke.yml`): builds an unsigned,
+  minified release APK and runs the JVM gateway contract tests for every main commit.
+  Successful runs retain the release candidate for 30 days. No debug APK, full test
+  suite, or repeat lint. The conflict detector still checks open PRs when main moves.
+- **CodeQL**: scans applicable PRs and scans the default branch nightly. It does not run on each merge.
+
+Gradle CI jobs validate the wrapper. New commits supersede older Android CI runs for the same PR.
 
 ### Releasing (`.github/workflows/release.yml`)
 
-Triggers on `git push tag v*`. Release APK uses R8 minification + resource shrinking.
-The `build-release` job has read-only contents permission. The separate `publish`
+1. Set `release-version.txt` to the intended version (without `v`) and land it on main.
+2. Wait for **Android Main Smoke** to succeed on the exact main commit you intend to tag.
+3. Push the matching `v*` tag for that commit. The `sign-release` job downloads the
+   unsigned release candidate from that commit's successful main push run, verifies its
+   package and version, and signs it without Gradle. If the artifact is missing or has
+   expired, rerun the exact main workflow run and retry the release after it succeeds.
+
+The signing job has read-only contents and Actions permissions. The separate `publish`
 job has contents/attestations write and OIDC permission, but no signing secrets.
 `RELEASE_CERTIFICATE_SHA256` must contain the independently trusted release signer
 fingerprint. The workflow verifies APK identity, attests its bytes, and checks
@@ -80,6 +103,23 @@ selected tag. Existing releases, including drafts, require manual recovery.
 - `const val` must use SCREAMING_SNAKE_CASE.
 - Trailing commas required. No trailing whitespace.
 - 120 char max line length.
+
+## Testing Guidelines
+
+Write tests that guard real failure modes, not tests that merely restate the implementation.
+
+### What to test
+- **State machines & concurrency:** WebSocket lifecycle, reconnect/backoff, streaming event ordering, out-of-order/duplicate frames, generation fencing, pending-send recovery, cancellation/race conditions.
+- **Non-trivial parsers, serializers & protocol contracts:** malformed/partial JSON, custom serializers or coercion, markdown/code-fence/tool-call edge cases, URI normalization.
+- **Security, auth & trust boundaries:** TLS/CA pinning, token and profile isolation, app-lock/LAN gates, permission checks, secret redaction/masking.
+- **Boundary, error & persistence paths:** empty/null/oversized inputs, offline/timeout/HTTP error mapping, retry ceilings and mutation no-replay, Room migrations, and named bug regressions (annotate with `#N`).
+
+### What NOT to write
+- **Plain `@Serializable` DTO / wire-type boilerplate:** do not add round-trip, default-value, or field-presence tests for plain `@Serializable` classes. `GatewayContractTest` and `GatewayRouteContractTest` already validate `RpcMethods.all`; only test custom serializers or non-trivial coercion.
+- **Tautologies & cosmetic mappings:** do not test data class constructors/defaults/copy, enum values, hardcoded labels/strings, theme color/contrast tweaks, or trivial 1:1 formatting/mapping helpers with no real branching or invariant.
+- **Mock-echo & trivial delegation tests:** do not write ViewModel or repository tests that mock every collaborator and only assert the stubbed return value or `coVerify` forwarding without testing real state transitions, validation, rollback, or error handling.
+- **Duplicate coverage:** do not re-test the same happy path in both a ViewModel suite (e.g. `ChatViewModelTest`) and its delegate/reducer suite; test once at the narrowest real boundary.
+- **Trivial `androidTest` smoke checks:** reserve `app/src/androidTest/` for real Compose interactions, gestures, layout/crash regressions, and Android/Room/device behavior (do not add emulator tests that only assert a static label or spinner renders).
 
 ## Architecture Conventions
 
@@ -207,11 +247,23 @@ This applies to every branch inside the content lambda. A state view outside
 See [`HermesScaffold.kt`](app/src/main/java/com/m57/hermescontrol/ui/common/HermesScaffold.kt)
 for the current inset implementation.
 
+### Profiles, REST & WebSocket Ownership
+
+- **Local vs. server profiles:** `AuthManager.selectedProfileId` (`ServerStoreState`) selects the local connection profile (server URL + credentials). `AuthManager.activeProfileId` selects the server-side Hermes profile, which is local to the device (`#1764`) and need not exist in local connection profiles.
+- **Switching profiles:** Route server-profile switches through `ProfileSwitchCoordinator.switchProfile(name)` and connection-profile switches through `switchConnectionProfile(...)`. Ordering matters: `AuthManager` updates and `switched` / `connectionSwitched` emissions clear `ChatViewModel` before `HermesWsClient` reconnects and delivers `gateway.ready`.
+- **Shared Retrofit client:** Keep REST calls on `ApiClient.hermesApi` (`ApiClient.kanbanApi` is a typed alias on the same instance) and `OkHttpProvider.json` (`ignoreUnknownKeys = true`). Reserve `ApiClient.createTempService(...)` for pre-login / connection probing so shared auth, cookies, and `mockkObject(ApiClient)` stubs stay intact.
+
+### Data, Chat & Session State
+
+- **`hidden` vs. `archived`:** `hidden` is a UI filter/pinning state (the session stays active and resumable; pinning unhides it). `archived` is lifecycle closure (`archived=only` query).
+- **Media stripping & hydration:** `HostMediaExtractor.strip` removes `MEDIA:<path>` directives for deduplication while preserving `Attachment.contentOffset` for `splitByMedia`. User messages re-hydrated from history with whole-line `@image:<path>` directives are converted into `Attachment`s via `userImageAttachments` during `mapServerMessages`, and `hideImageRefLines` hides those directive lines from rendered bubble text.
+
 ### Room Persistence
 
 - `ChatMessageEntity` / `ChatMessageDao` / `HermesDatabase` — chat messages survive
   app kills. `getMessagesForSession()` returns `suspend fun ...: List<ChatMessageEntity>`
   (not `Flow` — the caller controls the coroutine scope).
+- Use `HermesDatabase.setForTest(...)` to inject a test database instance in Room tests.
 - Room schema configuration is defined in `app/build.gradle.kts`; preserve schema export and migrations when updating Room.
 - `ChatViewModel` extends `AndroidViewModel` (needs Application for DB access).
 
@@ -266,13 +318,15 @@ gh pr create --base main --title "fix(#N): description" --body "Closes #N"
 - **AuthManager token** is ephemeral — it becomes invalid when the Hermes dashboard
   restarts. Symptom: 401 on every call. Fix: re-extract the token from the running
   gateway, don't assume the stored one is valid.
-- **Release signing** uses a keystore with env-var credentials (`KEYSTORE_PATH`,
+- **Release signing** uses a keystore with env-var credentials (`KEYSTORE_BASE64`,
   `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`). Don't commit keystore files or
   hardcode passwords.
 
 ## Things to Avoid
 
 - Don't run `./gradlew` tasks without an Android SDK — CI handles compilation, lint, and tests.
+- In unit tests that call `mockkObject(...)` on singletons (`AuthManager`, `ApiClient`, `HermesWsClient`, `NetworkMonitor`, `ChatNotificationService`, `ProfileSwitchCoordinator`, etc.), explicitly `unmockkObject(...)` / `unmockkAll()` in `@After` alongside `Dispatchers.resetMain()` so mocks do not leak across test classes.
+- `.gitignore` ignores `*.py` repo-wide; new Python automation under `.github/scripts/` needs an explicit negation (`.github/scripts/*.py` is already negated).
 - Don't remove `@OptIn(ExperimentalMaterial3Api::class)` from screens that use
   `SegmentedButton`, `PullToRefreshBox`, or other experimental M3 APIs.
 - Don't access `MaterialTheme.colorScheme.*` inside non-`@Composable` lambdas
@@ -303,8 +357,9 @@ of the `ktlint` job.
 com.m57.hermescontrol/
 ├── data/
 │   ├── config/     ServerStore, ConnectionProfile, migrations
-│   ├── local/      AuthManager, Room (ChatMessageEntity/Dao, HermesDatabase), AnalyticsCacheStore
+│   ├── local/      AuthManager, Room (ChatMessageEntity/Dao, HermesDatabase), AnalyticsCacheStore, PetPreferencesStore
 │   ├── model/      40+ data classes for API responses + requests
+│   ├── pet/        PetRepository, PetSheetCache (revision-cached spritesheets)
 │   ├── remote/     ApiClient, Retrofit service, OkHttp provider, cookie management
 │   ├── repository/ KanbanRepository, KanbanSyncCoordinator, VoiceNoteRepository
 │   ├── session/    ActiveSessionHolder
@@ -315,9 +370,9 @@ com.m57.hermescontrol/
 │   └── presets/    Default, Monochrome, Gruvbox, Catppuccin, AMOLED, Nord, Garnet
 ├── ui/
 │   ├── common/     HermesScaffold, StateViews, SharedComponents, DetailDialog, DetailRows
-│   └── 31 feature packages (achievements, analytics, authlogin, billing, bots,
+│   └── 32 feature packages (achievements, analytics, authlogin, billing, bots,
 │       channels, chat, config, connect, connectors, cron, files, gateway, kanban,
-│       keys, landing, logs, mcp, memory, model, pairing, plugins, process,
+│       keys, landing, logs, mcp, memory, model, pairing, pet, plugins, process,
 │       profiles, providers, sessions, settings, skills, system, toolsets,
 │       webhooks)
 ├── util/           CronExpressionFormatter, LocaleContextWrapper

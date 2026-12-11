@@ -98,6 +98,7 @@ import com.m57.hermescontrol.ui.common.SkeletonListState
 import com.m57.hermescontrol.ui.common.StatusBadge
 import com.m57.hermescontrol.ui.common.StatusBadgeType
 import com.m57.hermescontrol.ui.common.ToastEffect
+import com.m57.hermescontrol.ui.common.maskedSecret
 import kotlinx.coroutines.launch
 import com.m57.hermescontrol.ui.common.ExpressiveButton as Button
 import com.m57.hermescontrol.ui.common.ExpressiveCircularProgressIndicator as CircularProgressIndicator
@@ -456,7 +457,8 @@ private fun AddKeyDialog(
                     },
                     enabled = !isAdding,
                 )
-
+                // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                @Suppress("DEPRECATION")
                 OutlinedTextField(
                     value = newKeyValue,
                     onValueChange = onValueChange,
@@ -540,10 +542,8 @@ private fun EnvVarCard(
     val displayValue =
         if (isRevealed) {
             revealedValue.orEmpty()
-        } else if (config.isSet) {
-            config.redactedValue ?: "••••••••••••"
         } else {
-            stringResource(R.string.keys_label_not_configured)
+            maskedKeyValue(config) ?: stringResource(R.string.keys_label_not_configured)
         }
 
     val copiedMessage = stringResource(R.string.keys_copied_toast)
@@ -673,6 +673,8 @@ private fun EnvVarCard(
             // Value Display Box (Single-line, horizontally scrollable) or Edit Form
             if (isEditing) {
                 Column(modifier = Modifier.fillMaxWidth()) {
+                    // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                    @Suppress("DEPRECATION")
                     OutlinedTextField(
                         value = editedValue,
                         onValueChange = { editedValue = it },
@@ -875,3 +877,5 @@ private fun RestartBanner(
         }
     }
 }
+
+internal fun maskedKeyValue(config: EnvVarConfig): String? = maskedSecret(config.isSet)

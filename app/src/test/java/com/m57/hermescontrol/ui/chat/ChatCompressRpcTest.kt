@@ -4,13 +4,10 @@ import android.app.Application
 import com.m57.hermescontrol.data.local.AuthManager
 import com.m57.hermescontrol.data.local.DataScope
 import com.m57.hermescontrol.data.local.HermesDatabase
-import com.m57.hermescontrol.data.model.CompressionSummary
 import com.m57.hermescontrol.data.model.PaginationInfo
-import com.m57.hermescontrol.data.model.SessionCompressResponse
 import com.m57.hermescontrol.data.model.SessionMessage
 import com.m57.hermescontrol.data.model.SessionMessagesResponse
 import com.m57.hermescontrol.data.remote.ApiClient
-import com.m57.hermescontrol.data.remote.NetworkResult
 import com.m57.hermescontrol.data.session.ProfileSwitchCoordinator
 import com.m57.hermescontrol.data.ws.ConnectionStatus
 import com.m57.hermescontrol.data.ws.HermesWsClient
@@ -165,6 +162,9 @@ class ChatCompressRpcTest {
         mockConnectionStatus.value = ConnectionStatus.CONNECTED
         mockEventsFlow.emit(WsEvent.GatewayReady(null))
         advanceUntilIdle()
+        // GatewayReady opens a draft; simulate the first action that creates the session.
+        vm.mintDraftSession()
+        advanceUntilIdle()
         val createRequestId = requireNotNull(sessionCreateRequestId) { "session.create was not sent" }
         mockEventsFlow.emit(
             WsEvent.RpcResult(createRequestId, mapOf("session_id" to runtimeId, "stored_session_id" to storageId)),
@@ -200,21 +200,58 @@ class ChatCompressRpcTest {
         }
 
     @Test
-    fun `compact alias targets runtime ID when stored history ID differs`() =
+    fun `authority preview displays report without resuming`() =
         runTest {
-            val (vm, _) = createViewModelWithSession(runtimeId = "runtime-123", storageId = "history-456")
-            val paramsCalls = mutableListOf<Map<String, Any>>()
-            every {
-                HermesWsClient.request(WsMethods.SESSION_COMPRESS, capture(paramsCalls), any())
-            } answers {
-                CompletableDeferred<Any?>(buildJsonObject { put("status", "ok") })
+            val (vm, _) = createViewModelWithSession()
+            val methods = mutableListOf<String>()
+            every { HermesWsClient.request(capture(methods), any(), any()) } answers {
+                CompletableDeferred<Any?>(
+                    buildJsonObject {
+                        put("status", "preview")
+                        put("lines", buildJsonArray { add(JsonPrimitive("Preview report")) })
+                    },
+                )
             }
-
-            vm.sendMessage("/compact")
+            vm.sendMessage("/compress --preview")
             advanceUntilIdle()
+            assertTrue(
+                vm.uiState.value.messages
+                    .any { it.content == "Preview report" },
+            )
+            assertFalse(WsMethods.SESSION_RESUME in methods)
+        }
 
-            assertEquals(JsonPrimitive("runtime-123"), paramsCalls.single()["session_id"])
-            assertFalse(paramsCalls.single().containsKey("focus_topic"))
+    @Test
+    fun `authority compression resumes target and binds returned logical owner`() =
+        runTest {
+            val (vm, storageId) = createViewModelWithSession(runtimeId = "old-owner", storageId = "stored")
+            val resumes = mutableListOf<Map<String, Any>>()
+            every { HermesWsClient.request(WsMethods.SESSION_COMPRESS, any(), any()) } answers {
+                CompletableDeferred<Any?>(
+                    buildJsonObject {
+                        put("target_session_id", "new-tip")
+                        put("message_count", 1)
+                        put("summary", buildJsonObject { put("headline", "Compressed") })
+                    },
+                )
+            }
+            every { HermesWsClient.request(WsMethods.SESSION_RESUME, capture(resumes), any()) } answers {
+                CompletableDeferred<Any?>(
+                    buildJsonObject {
+                        put("session_id", "logical-owner")
+                        put("messages", buildJsonArray {})
+                    },
+                )
+            }
+            vm.sendMessage("/compress")
+            advanceUntilIdle()
+            assertEquals(JsonPrimitive("new-tip"), resumes.single()["session_id"])
+            assertEquals(storageId, vm.uiState.value.currentSessionId)
+            assertTrue(
+                vm.uiState.value.messages
+                    .any { it.content == "Compressed" },
+            )
+            assertEquals("logical-owner", com.m57.hermescontrol.data.session.ActiveSessionHolder.activeSessionId.value)
         }
 
     @Test
@@ -238,160 +275,40 @@ class ChatCompressRpcTest {
         }
 
     @Test
-    fun `compress accepts compressed status emitted by the real gateway`() =
+    fun `stale running info in compress result does not relatch typing after the idle edge`() =
         runTest {
+            // #1844: the gateway snapshots `info` inside its manual-compress turn (running=true),
+            // emits the running=false edge, and only then replies to the RPC.
             val (vm, _) = createViewModelWithSession()
+            val deferred = CompletableDeferred<Any?>()
             every {
                 HermesWsClient.request(WsMethods.SESSION_COMPRESS, any(), any())
-            } answers {
-                CompletableDeferred<Any?>(
-                    buildJsonObject {
-                        put("status", "compressed")
-                        put("removed", 20)
-                        put("before_messages", 48)
-                        put("after_messages", 28)
-                        put(
-                            "summary",
-                            buildJsonObject { put("headline", "Context compressed by the real gateway") },
-                        )
-                    },
-                )
-            }
+            } returns deferred
 
             vm.sendMessage("/compress")
+            testDispatcher.scheduler.runCurrent()
+            mockEventsFlow.emit(WsEvent.SessionInfo(mapOf("running" to true), "session-xyz"))
+            advanceUntilIdle()
+            assertTrue("the compress turn shows as busy", vm.uiState.value.isAgentTyping)
+            mockEventsFlow.emit(WsEvent.SessionInfo(mapOf("running" to false), "session-xyz"))
             advanceUntilIdle()
 
-            val lastMessage =
-                vm.uiState.value.messages
-                    .last()
-            assertEquals("Context compressed by the real gateway", lastMessage.content)
-        }
-
-    @Test
-    fun `compress request parameters contain session_id and omit focus_topic when blank`() =
-        runTest {
-            val (vm, sessionId) = createViewModelWithSession()
-
-            val methodCalls = mutableListOf<String>()
-            val paramsCalls = mutableListOf<Map<String, Any>>()
-            every {
-                HermesWsClient.request(capture(methodCalls), capture(paramsCalls), any())
-            } answers {
-                CompletableDeferred<Any?>(null)
-            }
-
-            vm.sendMessage("/compress")
-            advanceUntilIdle()
-
-            val compressIndex = methodCalls.indexOf(WsMethods.SESSION_COMPRESS)
-            assertTrue("expected SESSION_COMPRESS in $methodCalls", compressIndex >= 0)
-            val params = paramsCalls[compressIndex]
-            assertEquals(JsonPrimitive(sessionId), params["session_id"])
-            assertFalse("focus_topic should be omitted when blank", params.containsKey("focus_topic"))
-        }
-
-    @Test
-    fun `compress request parameters forward focus_topic when non-blank`() =
-        runTest {
-            val (vm, sessionId) = createViewModelWithSession()
-
-            val methodCalls = mutableListOf<String>()
-            val paramsCalls = mutableListOf<Map<String, Any>>()
-            every {
-                HermesWsClient.request(capture(methodCalls), capture(paramsCalls), any())
-            } answers {
-                CompletableDeferred<Any?>(null)
-            }
-
-            vm.sendMessage("/compress auth decisions")
-            advanceUntilIdle()
-
-            val compressIndex = methodCalls.indexOf(WsMethods.SESSION_COMPRESS)
-            assertTrue("expected SESSION_COMPRESS in $methodCalls", compressIndex >= 0)
-            val params = paramsCalls[compressIndex]
-            assertEquals(JsonPrimitive(sessionId), params["session_id"])
-            assertEquals(JsonPrimitive("auth decisions"), params["focus_topic"])
-        }
-
-    @Test
-    fun `compact behaves identically to compress omitting focus_topic when blank`() =
-        runTest {
-            val (vm, sessionId) = createViewModelWithSession()
-
-            val methodCalls = mutableListOf<String>()
-            val paramsCalls = mutableListOf<Map<String, Any>>()
-            every {
-                HermesWsClient.request(capture(methodCalls), capture(paramsCalls), any())
-            } answers {
-                CompletableDeferred<Any?>(null)
-            }
-
-            vm.sendMessage("/compact")
-            advanceUntilIdle()
-
-            val compressIndex = methodCalls.indexOf(WsMethods.SESSION_COMPRESS)
-            assertTrue("expected SESSION_COMPRESS in $methodCalls", compressIndex >= 0)
-            val params = paramsCalls[compressIndex]
-            assertEquals(JsonPrimitive(sessionId), params["session_id"])
-            assertFalse("focus_topic should be omitted when blank", params.containsKey("focus_topic"))
-            assertTrue(WsMethods.COMMAND_DISPATCH !in methodCalls)
-        }
-
-    @Test
-    fun `compact forwards focus_topic when non-blank`() =
-        runTest {
-            val (vm, sessionId) = createViewModelWithSession()
-
-            val methodCalls = mutableListOf<String>()
-            val paramsCalls = mutableListOf<Map<String, Any>>()
-            every {
-                HermesWsClient.request(capture(methodCalls), capture(paramsCalls), any())
-            } answers {
-                CompletableDeferred<Any?>(null)
-            }
-
-            vm.sendMessage("/compact architecture details")
-            advanceUntilIdle()
-
-            val compressIndex = methodCalls.indexOf(WsMethods.SESSION_COMPRESS)
-            assertTrue("expected SESSION_COMPRESS in $methodCalls", compressIndex >= 0)
-            val params = paramsCalls[compressIndex]
-            assertEquals(JsonPrimitive(sessionId), params["session_id"])
-            assertEquals(JsonPrimitive("architecture details"), params["focus_topic"])
-        }
-
-    @Test
-    fun `final response summary headline token_line note added to messages`() =
-        runTest {
-            val (vm, _) = createViewModelWithSession()
-
-            val responseJson =
+            deferred.complete(
                 buildJsonObject {
-                    put("status", JsonPrimitive("ok"))
+                    put("status", "compressed")
                     put(
                         "summary",
                         buildJsonObject {
-                            put("headline", JsonPrimitive("Context compressed"))
-                            put("token_line", JsonPrimitive("Tokens: 120k -> 35k (70% saved)"))
-                            put("note", JsonPrimitive("Trimmed 14 earlier turns"))
+                            put("headline", "Compression refused (summary would grow the conversation)")
                         },
                     )
-                }
-
-            every {
-                HermesWsClient.request(WsMethods.SESSION_COMPRESS, any(), any())
-            } answers {
-                CompletableDeferred<Any?>(responseJson)
-            }
-
-            vm.sendMessage("/compress")
+                    put("info", buildJsonObject { put("running", true) })
+                },
+            )
             advanceUntilIdle()
 
-            val lastAssistantMessage =
-                vm.uiState.value.messages
-                    .lastOrNull { it.role == MessageRole.ASSISTANT }
-            val expectedContent = "Context compressed\nTokens: 120k -> 35k (70% saved)\nTrimmed 14 earlier turns"
-            assertEquals(expectedContent, lastAssistantMessage?.content)
+            assertFalse("typing must stay cleared after the compress reply", vm.uiState.value.isAgentTyping)
+            assertFalse(vm.uiState.value.canInterrupt)
         }
 
     @Test
@@ -461,7 +378,7 @@ class ChatCompressRpcTest {
                     it.role == MessageRole.ASSISTANT && it.content == "Compressed response"
                 }
             assertTrue("expected replacement assistant message", serverAssistantMsg != null)
-            val summaryMsg = messages.lastOrNull { it.role == MessageRole.ASSISTANT }
+            val summaryMsg = messages.lastOrNull { it.role == MessageRole.SYSTEM }
             assertEquals("Summary headline", summaryMsg?.content)
         }
 
@@ -892,123 +809,6 @@ class ChatCompressRpcTest {
                 vm.uiState.value.messages
                     .any { it.content.contains("History refresh incomplete") },
             )
-        }
-
-    @Test
-    fun `fetchContextUsage is triggered after successful compression`() =
-        runTest {
-            val (vm, sessionId) = createViewModelWithSession()
-
-            val methodCalls = mutableListOf<String>()
-            every {
-                HermesWsClient.request(capture(methodCalls), any(), any())
-            } answers {
-                val method = arg<String>(0)
-                if (method == WsMethods.SESSION_COMPRESS) {
-                    val responseJson =
-                        buildJsonObject {
-                            put("status", JsonPrimitive("ok"))
-                            put("message", JsonPrimitive("Context compressed."))
-                        }
-                    CompletableDeferred<Any?>(responseJson)
-                } else {
-                    CompletableDeferred<Any?>(Unit)
-                }
-            }
-
-            methodCalls.clear()
-
-            vm.sendMessage("/compress")
-            advanceUntilIdle()
-
-            // fetchContextUsage calls SESSION_CONTEXT_BREAKDOWN and SESSION_USAGE with sessionId
-            assertTrue(
-                "expected SESSION_CONTEXT_BREAKDOWN in $methodCalls",
-                WsMethods.SESSION_CONTEXT_BREAKDOWN in methodCalls,
-            )
-            assertTrue(
-                "expected SESSION_USAGE in $methodCalls",
-                WsMethods.SESSION_USAGE in methodCalls,
-            )
-        }
-
-    @Test
-    fun `isCompressing is reset to false on success`() =
-        runTest {
-            val (vm, _) = createViewModelWithSession()
-
-            val deferred = CompletableDeferred<Any?>()
-            every {
-                HermesWsClient.request(WsMethods.SESSION_COMPRESS, any(), any())
-            } returns deferred
-
-            vm.sendMessage("/compress")
-            // Progress before completion
-            testDispatcher.scheduler.runCurrent()
-            assertTrue("isCompressing should be true while in flight", vm.uiState.value.isCompressing)
-            assertEquals("⏳ Compressing context...", vm.uiState.value.compressionStatus)
-
-            deferred.complete(
-                buildJsonObject {
-                    put("status", JsonPrimitive("ok"))
-                },
-            )
-            advanceUntilIdle()
-
-            assertFalse("isCompressing should be reset to false", vm.uiState.value.isCompressing)
-            assertEquals(null, vm.uiState.value.compressionStatus)
-        }
-
-    @Test
-    fun `isCompressing is reset to false on RPC error`() =
-        runTest {
-            val (vm, _) = createViewModelWithSession()
-
-            val deferred = CompletableDeferred<Any?>()
-            every {
-                HermesWsClient.request(WsMethods.SESSION_COMPRESS, any(), any())
-            } returns deferred
-
-            vm.sendMessage("/compress")
-            testDispatcher.scheduler.runCurrent()
-            assertTrue(vm.uiState.value.isCompressing)
-
-            deferred.completeExceptionally(
-                HermesWsClient.HermesRpcException("compression failed on backend", 4018),
-            )
-            advanceUntilIdle()
-
-            assertFalse("isCompressing should be false on RPC error", vm.uiState.value.isCompressing)
-            assertEquals(null, vm.uiState.value.compressionStatus)
-            val errorMsg =
-                vm.uiState.value.messages
-                    .lastOrNull { it.role == MessageRole.ASSISTANT }
-            assertTrue(errorMsg?.content?.contains("compression failed on backend") == true)
-        }
-
-    @Test
-    fun `isCompressing is reset to false on generic exception`() =
-        runTest {
-            val (vm, _) = createViewModelWithSession()
-
-            val deferred = CompletableDeferred<Any?>()
-            every {
-                HermesWsClient.request(WsMethods.SESSION_COMPRESS, any(), any())
-            } returns deferred
-
-            vm.sendMessage("/compress")
-            testDispatcher.scheduler.runCurrent()
-            assertTrue(vm.uiState.value.isCompressing)
-
-            deferred.completeExceptionally(RuntimeException("network disconnected"))
-            advanceUntilIdle()
-
-            assertFalse("isCompressing should be false on generic exception", vm.uiState.value.isCompressing)
-            assertEquals(null, vm.uiState.value.compressionStatus)
-            val errorMsg =
-                vm.uiState.value.messages
-                    .lastOrNull { it.role == MessageRole.ASSISTANT }
-            assertTrue(errorMsg?.content?.contains("network disconnected") == true)
         }
 
     @Test

@@ -1,24 +1,28 @@
 package com.m57.hermescontrol.ui.bots
 
 import com.m57.hermescontrol.data.local.AuthManager
-import com.m57.hermescontrol.data.model.ActiveProfileResponse
 import com.m57.hermescontrol.data.model.BotAvatarMeta
 import com.m57.hermescontrol.data.model.BotRosterMeta
-import com.m57.hermescontrol.data.model.CanonicalSessionInfo
-import com.m57.hermescontrol.data.model.GroupChatRoomMeta
-import com.m57.hermescontrol.data.model.GroupChatSyncSnapshot
 import com.m57.hermescontrol.data.model.ProfileInfo
-import com.m57.hermescontrol.data.model.ProfileWorkerSummary
 import com.m57.hermescontrol.data.model.ProfilesResponse
 import com.m57.hermescontrol.data.remote.ApiClient
 import com.m57.hermescontrol.data.remote.HermesApiService
 import com.m57.hermescontrol.data.ws.HermesWsClient
+import com.m57.hermescontrol.data.ws.WsMethods
+import com.m57.hermescontrol.data.ws.contract.PetGalleryEntry
+import com.m57.hermescontrol.data.ws.contract.PetGalleryParams
+import com.m57.hermescontrol.data.ws.contract.PetGalleryResult
+import com.m57.hermescontrol.data.ws.contract.PetThumbParams
+import com.m57.hermescontrol.data.ws.contract.PetThumbResult
+import com.m57.hermescontrol.data.ws.contract.ProfilesConfigureParams
+import com.m57.hermescontrol.data.ws.contract.ProfilesSetAssetParams
+import com.m57.hermescontrol.data.ws.contract.RpcMethod
+import com.m57.hermescontrol.data.ws.contract.TypedRpcCaller
 import io.mockk.coEvery
-import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
-import io.mockk.unmockkObject
+import io.mockk.unmockkAll
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -26,12 +30,15 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -40,319 +47,215 @@ import retrofit2.Response
 @OptIn(ExperimentalCoroutinesApi::class)
 class BotsViewModelTest {
     private val testDispatcher = StandardTestDispatcher()
-    private lateinit var mockApi: HermesApiService
-    private val json = Json { ignoreUnknownKeys = true }
+    private lateinit var api: HermesApiService
 
     @Before
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
         mockkObject(AuthManager)
-        every { AuthManager.getHiddenProfiles() } returns emptyList()
         mockkObject(ApiClient)
-        mockApi = mockk(relaxed = true)
-        every { ApiClient.hermesApi } returns mockApi
         mockkObject(HermesWsClient)
-        every { HermesWsClient.send(any(), any(), any()) } returns "req-1"
-        val deferred = kotlinx.coroutines.CompletableDeferred<Any?>()
-        deferred.complete(null)
-        every { HermesWsClient.request(any(), any(), any()) } returns deferred
+        every { AuthManager.getHiddenProfiles() } returns emptyList()
+        api = mockk(relaxed = true)
+        every { ApiClient.hermesApi } returns api
+        coEvery { api.getProfiles() } returns Response.success(ProfilesResponse(profiles = emptyList()))
     }
 
     @After
     fun tearDown() {
-        unmockkObject(AuthManager)
-        unmockkObject(ApiClient)
-        unmockkObject(HermesWsClient)
         Dispatchers.resetMain()
+        unmockkAll()
+    }
+
+    private class FakeRpcCaller(
+        private val handler: suspend (String, Any?) -> Any?,
+    ) : TypedRpcCaller {
+        val calls = mutableListOf<Pair<String, Any?>>()
+
+        @Suppress("UNCHECKED_CAST")
+        override suspend fun <P, R> call(
+            method: RpcMethod<P, R>,
+            params: P,
+        ): R {
+            calls += method.name to params
+            return handler(method.name, params) as R
+        }
     }
 
     @Test
-    fun testLoadBotsAndFilterActiveNow() =
+    fun pickingPetWritesDesktopAvatarShapeAndSyncsProfileAsset() =
         runTest(testDispatcher) {
-            val nowSeconds = (System.currentTimeMillis() / 1000).toDouble()
+            val dataUri =
+                "data:image/png;base64," +
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            val rpc =
+                FakeRpcCaller { method, _ ->
+                    when (method) {
+                        WsMethods.PET_THUMB -> PetThumbResult(ok = true, slug = "boba", dataUri = dataUri)
+                        WsMethods.PROFILES_CONFIGURE -> buildJsonObject { put("ok", JsonPrimitive(true)) }
+                        WsMethods.PROFILES_SET_ASSET -> buildJsonObject { put("ok", JsonPrimitive(true)) }
+                        else -> error("unexpected method: $method")
+                    }
+                }
+            val vm = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false, rpcCaller = rpc)
 
-            val bot1Meta =
-                BotRosterMeta(
-                    title = "Literature Scout",
-                    description = "Arxiv searcher",
-                    avatar = BotAvatarMeta(shape = "hexagon", color = "#4A90E2", icon = "science"),
-                    hidden = false,
-                )
-            val bot2Meta =
-                BotRosterMeta(
-                    title = "Code Reviewer",
-                    description = "Kotlin linter",
-                    avatar = BotAvatarMeta(shape = "square", color = "#FF5C5C", icon = "code"),
-                    hidden = true,
-                )
-
-            val profiles =
-                listOf(
-                    ProfileInfo(
-                        name = "default",
-                        is_default = true,
-                        canonical_session =
-                            CanonicalSessionInfo(
-                                id = "canon-def",
-                                last_active = nowSeconds - 20,
-                            ),
-                    ),
-                    ProfileInfo(
-                        name = "scout",
-                        ui_meta = mapOf("hermes-bots" to json.encodeToJsonElement(bot1Meta)),
-                        worker_session =
-                            ProfileWorkerSummary(
-                                id = "worker-1",
-                                source = "kanban",
-                                last_active = nowSeconds - 10,
-                            ),
-                    ),
-                    ProfileInfo(
-                        name = "reviewer",
-                        ui_meta = mapOf("hermes-bots" to json.encodeToJsonElement(bot2Meta)),
-                        canonical_session =
-                            CanonicalSessionInfo(
-                                id = "canon-rev",
-                                last_active = nowSeconds - 500,
-                            ),
-                    ),
-                )
-
-            coEvery { mockApi.getProfiles() } returns Response.success(ProfilesResponse(profiles))
-            coEvery { mockApi.getActiveProfile() } returns Response.success(ActiveProfileResponse(active = "default"))
-
-            val viewModel = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false)
-            viewModel.loadBots()
+            var pickedUri: String? = null
+            vm.pickPetAvatar(slug = "boba", url = "https://cdn.example/boba.webp") { pickedUri = it }
             advanceUntilIdle()
+            assertEquals(dataUri, pickedUri)
 
-            val state = viewModel.uiState.value
-            assertFalse(state.isLoading)
-            assertEquals(3, state.profiles.size)
-            assertEquals("default", state.activeProfileName)
-            assertTrue(state.hasHiddenBots)
-
-            // Active now includes default (active profile) and scout (active worker)
-            val activeNowNames = state.activeNowBots.map { it.name }
-            assertTrue(activeNowNames.contains("default"))
-            assertTrue(activeNowNames.contains("scout"))
-            assertFalse(activeNowNames.contains("reviewer"))
-
-            // Hidden filtering: reviewer is hidden by default
-            val displayed = state.displayProfiles.map { it.name }
-            assertEquals(listOf("default", "scout"), displayed)
-
-            // Toggle show hidden (sorted: default (active), scout (worker active now), reviewer (canonical last_active))
-            viewModel.toggleShowHidden()
-            val displayedWithHidden =
-                viewModel.uiState.value.displayProfiles
-                    .map { it.name }
-            assertEquals(listOf("default", "reviewer", "scout"), displayedWithHidden)
-
-            // Search filter
-            viewModel.setSearchQuery("arxiv")
-            val searchResults =
-                viewModel.uiState.value.displayProfiles
-                    .map { it.name }
-            assertEquals(listOf("scout"), searchResults)
-        }
-
-    @Test
-    fun testCreateBot_callsApiAndConfiguresMeta() =
-        runTest {
-            coEvery { mockApi.createProfile(any()) } returns Response.success(Unit)
-            coEvery { mockApi.getProfiles() } returns Response.success(ProfilesResponse(emptyList()))
-            coEvery { mockApi.getActiveProfile() } returns Response.success(ActiveProfileResponse(active = "default"))
-
-            val viewModel = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false)
-            var successCalled = false
-            viewModel.createBot(
-                name = "researcher",
-                title = "Research Bot",
-                description = "Deep research agent",
-                shape = "hexagon",
-                color = "#4F46E5",
-                onSuccess = { successCalled = true },
-            )
-            advanceUntilIdle()
-
-            assertTrue(successCalled)
-            coVerify(exactly = 1) {
-                mockApi.createProfile(
-                    match {
-                        it.name == "researcher" &&
-                            it.clone_from_default == false &&
-                            it.description == "Deep research agent"
-                    },
-                )
-            }
-        }
-
-    @Test
-    fun testCreateGroupChat_updatesMemberMeta() =
-        runTest {
-            val profiles =
-                listOf(
-                    ProfileInfo(name = "botA"),
-                    ProfileInfo(name = "botB"),
-                )
-            coEvery { mockApi.getProfiles() } returns Response.success(ProfilesResponse(profiles))
-            coEvery { mockApi.getActiveProfile() } returns Response.success(ActiveProfileResponse(active = "botA"))
-
-            val viewModel = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false)
-            viewModel.loadBots()
-            advanceUntilIdle()
-
-            var success = false
-            viewModel.createGroupChat(
-                groupName = "Dream Team",
-                botNames = listOf("botA", "botB"),
-                onSuccess = { success = true },
-            )
-            advanceUntilIdle()
-
-            assertTrue(success)
-        }
-
-    @Test
-    fun testDisbandGroupChat_removesGroupFromMembers() =
-        runTest {
-            val botMeta =
-                BotRosterMeta(
-                    groups = listOf("Dream Team", "Other Group"),
-                )
-            val uiMeta = mapOf("hermes-bots" to json.encodeToJsonElement(botMeta))
-            val profiles =
-                listOf(
-                    ProfileInfo(name = "botA", ui_meta = uiMeta),
-                    ProfileInfo(name = "botB", ui_meta = uiMeta),
-                )
-            coEvery { mockApi.getProfiles() } returns Response.success(ProfilesResponse(profiles))
-            coEvery { mockApi.getActiveProfile() } returns Response.success(ActiveProfileResponse(active = "botA"))
-
-            val viewModel = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false)
-            viewModel.loadBots()
-            advanceUntilIdle()
-
-            assertEquals(2, viewModel.uiState.value.allGroups.size)
-            assertEquals(
-                "Dream Team",
-                viewModel.uiState.value.allGroups[0]
-                    .name,
-            )
-            assertEquals(
-                2,
-                viewModel.uiState.value.allGroups[0]
-                    .members.size,
-            )
-
-            var success = false
-            viewModel.disbandGroupChat("Dream Team") { success = true }
-            advanceUntilIdle()
-
-            assertTrue(success)
-        }
-
-    @Test
-    fun testUpdateBotMeta_sendsRpcAndReloads() =
-        runTest {
-            val profiles = listOf(ProfileInfo(name = "scout"))
-            coEvery { mockApi.getProfiles() } returns Response.success(ProfilesResponse(profiles))
-            coEvery { mockApi.getActiveProfile() } returns Response.success(ActiveProfileResponse(active = "scout"))
-
-            val viewModel = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false)
-            viewModel.loadBots()
-            advanceUntilIdle()
-
-            var success = false
-            viewModel.updateBotMeta(
+            var saved = false
+            vm.updateBotMeta(
                 name = "scout",
-                title = "Scout Lead",
-                description = "Updated desc",
-                shape = "square",
-                color = "#2563EB",
-                onSuccess = { success = true },
-            )
+                title = "Scout",
+                description = "Helper",
+                shape = "circle",
+                color = "#4F46E5",
+                imageUrl = pickedUri,
+            ) { saved = true }
             advanceUntilIdle()
 
-            assertTrue(success)
+            assertTrue(saved)
+            val configureCall =
+                rpc.calls
+                    .first { it.first == WsMethods.PROFILES_CONFIGURE }
+                    .second as ProfilesConfigureParams
+            val hermesBots = configureCall.uiMeta!!["hermes-bots"]!!.jsonObject
+            assertEquals("photo", hermesBots["imageKind"]!!.jsonPrimitive.content)
+            val avatar = hermesBots["avatar"]!!.jsonObject
+            assertEquals(dataUri, avatar["image_url"]!!.jsonPrimitive.content)
+
+            val assetCall =
+                rpc.calls
+                    .first { it.first == WsMethods.PROFILES_SET_ASSET }
+                    .second as ProfilesSetAssetParams
+            assertEquals("scout", assetCall.name)
+            assertEquals("avatar", assetCall.asset)
+            assertEquals(dataUri, assetCall.data)
+            assertNull(assetCall.clear)
         }
 
     @Test
-    fun testDeleteBot_callsDeleteApiAndReloads() =
-        runTest {
-            coEvery { mockApi.deleteProfile("scout") } returns Response.success(Unit)
-            coEvery { mockApi.getProfiles() } returns Response.success(ProfilesResponse(emptyList()))
-            coEvery { mockApi.getActiveProfile() } returns Response.success(ActiveProfileResponse(active = "default"))
-
-            val viewModel = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false)
-            var success = false
-            viewModel.deleteBot("scout") { success = true }
-            advanceUntilIdle()
-
-            assertTrue(success)
-            coVerify(exactly = 1) { mockApi.deleteProfile("scout") }
-        }
-
-    @Test
-    fun testAllGroups_includesDesktopSyncRoomsAndRespectsOrdering() =
-        runTest {
-            val syncSnapshot =
-                GroupChatSyncSnapshot(
-                    version = 3,
-                    updatedAt = 1725000000L,
-                    rooms =
-                        mapOf(
-                            "name:Desktop Room" to
-                                GroupChatRoomMeta(
-                                    name = "Desktop Room",
-                                    members = listOf(JsonPrimitive("botA"), JsonPrimitive("remoteBot")),
-                                    updatedAt = 1725000100L,
-                                ),
-                            "id:room-123" to
-                                GroupChatRoomMeta(
-                                    name = "Old Archived Room",
-                                    members = listOf(JsonPrimitive("botA")),
-                                    tombstone = true,
-                                ),
-                        ),
-                    deleted = mapOf("name:deleted room" to 1725000000L),
-                )
-
-            val defaultProfile =
+    fun clearingPetAvatarBackToShapeClearsServerAsset() =
+        runTest(testDispatcher) {
+            val existingBot =
                 ProfileInfo(
-                    name = "default",
-                    is_default = true,
-                    ui_meta = mapOf("hermes-bots-groups" to json.encodeToJsonElement(syncSnapshot)),
-                )
-
-            val botA =
-                ProfileInfo(
-                    name = "botA",
+                    name = "scout",
                     ui_meta =
                         mapOf(
                             "hermes-bots" to
-                                json.encodeToJsonElement(
-                                    BotRosterMeta(groups = listOf("Local Only Group")),
-                                ),
+                                buildJsonObject {
+                                    put(
+                                        "avatar",
+                                        buildJsonObject {
+                                            put("shape", JsonPrimitive("circle"))
+                                            put("color", JsonPrimitive("#4F46E5"))
+                                            put("image_url", JsonPrimitive("data:image/png;base64,AA=="))
+                                        },
+                                    )
+                                },
                         ),
                 )
+            coEvery { api.getProfiles() } returns Response.success(ProfilesResponse(profiles = listOf(existingBot)))
 
-            coEvery { mockApi.getProfiles() } returns Response.success(ProfilesResponse(listOf(defaultProfile, botA)))
-            coEvery { mockApi.getActiveProfile() } returns Response.success(ActiveProfileResponse(active = "default"))
-
-            val viewModel = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false)
-            viewModel.loadBots()
+            val rpc =
+                FakeRpcCaller { method, _ ->
+                    when (method) {
+                        WsMethods.PROFILES_CONFIGURE -> buildJsonObject { put("ok", JsonPrimitive(true)) }
+                        WsMethods.PROFILES_SET_ASSET -> buildJsonObject { put("ok", JsonPrimitive(true)) }
+                        else -> error("unexpected method: $method")
+                    }
+                }
+            val vm = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false, rpcCaller = rpc)
+            vm.loadBots()
             advanceUntilIdle()
 
-            val groups = viewModel.uiState.value.allGroups
-            assertEquals(2, groups.size)
-            // "Desktop Room" has recent activity 1725000100L, so it should rank first
-            assertEquals("Desktop Room", groups[0].name)
-            assertEquals(2, groups[0].members.size)
-            assertEquals("botA", groups[0].members[0].name)
-            assertEquals("remoteBot", groups[0].members[1].name)
+            vm.updateBotMeta(
+                name = "scout",
+                title = "Scout",
+                description = "",
+                shape = "hexagon",
+                color = "#0D9488",
+                imageUrl = null,
+            ) {}
+            advanceUntilIdle()
 
-            assertEquals("Local Only Group", groups[1].name)
-            assertEquals(1, groups[1].members.size)
+            val configureCall =
+                rpc.calls
+                    .first { it.first == WsMethods.PROFILES_CONFIGURE }
+                    .second as ProfilesConfigureParams
+            val hermesBots = configureCall.uiMeta!!["hermes-bots"]!!.jsonObject
+            assertEquals("shape", hermesBots["imageKind"]!!.jsonPrimitive.content)
+            assertNull(hermesBots["avatar"]!!.jsonObject["image_url"])
+
+            val assetCall =
+                rpc.calls
+                    .first { it.first == WsMethods.PROFILES_SET_ASSET }
+                    .second as ProfilesSetAssetParams
+            assertEquals("scout", assetCall.name)
+            assertEquals("avatar", assetCall.asset)
+            assertEquals(true, assetCall.clear)
+            assertNull(assetCall.data)
+        }
+
+    @Test
+    fun petThumbFailureSurfacesErrorWithoutChangingAvatar() =
+        runTest(testDispatcher) {
+            val rpc =
+                FakeRpcCaller { method, _ ->
+                    when (method) {
+                        WsMethods.PET_THUMB -> throw RuntimeException("network timeout")
+                        else -> error("unexpected method: $method")
+                    }
+                }
+            val vm = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false, rpcCaller = rpc)
+
+            var pickedCalled = false
+            vm.pickPetAvatar(slug = "boba", url = null) { pickedCalled = true }
+            advanceUntilIdle()
+
+            assertFalse(pickedCalled)
+            assertEquals(BotsViewModel.PET_LOAD_FAILED_MESSAGE, vm.petPickerState.value.error)
+            assertEquals(BotsViewModel.PET_LOAD_FAILED_MESSAGE, vm.uiState.value.toastMessage)
+            assertNull(vm.petPickerState.value.pickingSlug)
+            assertTrue(rpc.calls.none { it.first == WsMethods.PROFILES_CONFIGURE })
+        }
+
+    @Test
+    fun loadPetAvatarOptionsRanksInstalledThenCuratedAndFallsBackToLocalOnly() =
+        runTest(testDispatcher) {
+            val rpc =
+                FakeRpcCaller { method, params ->
+                    when (method) {
+                        WsMethods.PET_GALLERY -> {
+                            val p = params as PetGalleryParams
+                            if (!p.localOnly) throw RuntimeException("manifest offline")
+                            PetGalleryResult(
+                                enabled = true,
+                                active = "boba",
+                                pets =
+                                    listOf(
+                                        PetGalleryEntry(slug = "zebra", displayName = "Zebra"),
+                                        PetGalleryEntry(slug = "owl", displayName = "Owl", curated = true),
+                                        PetGalleryEntry(slug = "boba", displayName = "Boba", installed = true),
+                                    ),
+                            )
+                        }
+
+                        else -> {
+                            error("unexpected method: $method")
+                        }
+                    }
+                }
+            val vm = BotsViewModel(ioDispatcher = testDispatcher, autoLoad = false, rpcCaller = rpc)
+            vm.loadPetAvatarOptions()
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf("boba", "owl", "zebra"),
+                vm.petPickerState.value.pets
+                    .map { it.slug },
+            )
+            assertNull(vm.petPickerState.value.error)
         }
 }

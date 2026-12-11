@@ -75,8 +75,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.text.BidiFormatter
 import com.m57.hermescontrol.R
 import com.m57.hermescontrol.applock.DropdownMenu
+import com.m57.hermescontrol.data.model.normalizeAdvertisedReasoningEfforts
 import kotlinx.coroutines.withTimeoutOrNull
 import com.m57.hermescontrol.ui.common.ExpressiveCircularProgressIndicator as CircularProgressIndicator
 import com.m57.hermescontrol.ui.common.ExpressiveSwitch as Switch
@@ -118,6 +120,7 @@ fun ComposerToolbar(
     onSend: () -> Unit = {},
     canDisableReasoning: Boolean? = null,
     supportsReasoning: Boolean? = null,
+    reasoningEfforts: List<String>? = null,
     fastMode: Boolean = false,
     fastSupported: Boolean = false,
     isFastModeChanging: Boolean = false,
@@ -215,10 +218,12 @@ fun ComposerToolbar(
         // Model + reasoning pill — wraps its content inside the free space,
         // pushing the mic/action buttons to the far end
         val modelScrollState = rememberScrollState()
+        val modelPlaceholder = stringResource(R.string.chat_model_label)
         val modelLabel =
             currentSessionModel?.let { model ->
-                composerModelLabel(model, showProvider = showModelProvider)
-            } ?: "Model"
+                // Model ids are Latin: isolate them so an RTL locale keeps them intact.
+                BidiFormatter.getInstance().unicodeWrap(composerModelLabel(model, showProvider = showModelProvider))
+            } ?: modelPlaceholder
         LaunchedEffect(modelLabel) {
             modelScrollState.scrollTo(0)
         }
@@ -291,7 +296,13 @@ fun ComposerToolbar(
                         Text(
                             text =
                                 if (reasoningDisabledForModel) {
-                                    if (fastMode) stringResource(R.string.chat_fast_mode_label) else "No reasoning"
+                                    if (fastMode) {
+                                        stringResource(
+                                            R.string.chat_fast_mode_label,
+                                        )
+                                    } else {
+                                        stringResource(R.string.chat_reasoning_none_label)
+                                    }
                                 } else {
                                     val targetEffort = pendingReasoningLevel ?: reasoningLevel
                                     val wire = if (pendingReasoningLevel != null) null else reasoningWireLevel
@@ -390,7 +401,7 @@ fun ComposerToolbar(
                         HorizontalDivider()
 
                         Text(
-                            text = "REASONING",
+                            text = stringResource(R.string.chat_reasoning_section),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                             fontWeight = FontWeight.Bold,
@@ -398,7 +409,7 @@ fun ComposerToolbar(
                         )
                         if (canDisable == false) {
                             Text(
-                                text = "reasoning always on",
+                                text = stringResource(R.string.chat_reasoning_always_on),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
@@ -406,30 +417,28 @@ fun ComposerToolbar(
                         }
                         if (reasoningDisabledForModel) {
                             Text(
-                                text = "no reasoning parameter for this model",
+                                text = stringResource(R.string.chat_reasoning_unsupported),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
                             )
                         }
-                        val allLevels =
-                            listOf(
-                                "none" to "None",
-                                "minimal" to "Minimal",
-                                "low" to "Low",
-                                "medium" to "Med",
-                                "high" to "High",
-                                "xhigh" to "XHigh",
-                                "max" to "Max",
-                                "ultra" to "Ultra",
+                        val availableLevels = composerReasoningMenuLevels(reasoningEfforts)
+                        val requestedLevel = pendingReasoningLevel ?: reasoningLevel
+                        val effectiveWireLevel = if (pendingReasoningLevel != null) null else reasoningWireLevel
+                        val selectedLevel =
+                            checkedReasoningEffort(
+                                requestedLevel = requestedLevel,
+                                wireLevel = effectiveWireLevel,
+                                availableLevels = availableLevels.map { it.first },
                             )
-                        allLevels.forEach { (level, label) ->
+                        availableLevels.forEach { (level, label) ->
                             val isNone = level == "none"
                             val noneDisabled = isNone && (canDisable == false || reasoningDisabledForModel)
-                            val isSelected = (pendingReasoningLevel ?: reasoningLevel) == level
+                            val isSelected = selectedLevel.equals(level, ignoreCase = true)
                             val isClampedTarget =
-                                isSelected && reasoningWireLevel != null &&
-                                    !reasoningWireLevel.equals(level, ignoreCase = true)
+                                isSelected && effectiveWireLevel != null &&
+                                    !effectiveWireLevel.equals(level, ignoreCase = true)
                             DropdownMenuItem(
                                 text = {
                                     Column {
@@ -504,7 +513,6 @@ fun ComposerToolbar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // Attach button
                 FilledIconButton(
                     onClick = onAttachTap,
                     shapes = IconButtonDefaults.shapes(),
@@ -573,7 +581,10 @@ fun ComposerToolbar(
                         ) {
                             Icon(
                                 imageVector = if (isListening) Icons.Default.Stop else Icons.Outlined.Mic,
-                                contentDescription = if (isListening) "Stop listening" else "Mic",
+                                contentDescription =
+                                    stringResource(
+                                        if (isListening) R.string.chat_stop_listening else R.string.chat_mic,
+                                    ),
                                 tint = if (isConnected) micColors.contentColor else micColors.disabledContentColor,
                             )
                         }
@@ -684,7 +695,7 @@ fun ComposerToolbar(
                                         if (canInterrupt) {
                                             stringResource(R.string.chat_voice_stop_generating)
                                         } else {
-                                            "Stop listening"
+                                            stringResource(R.string.chat_stop_listening)
                                         },
                                     tint = actionTint,
                                 )
@@ -693,7 +704,7 @@ fun ComposerToolbar(
                             ActionGlyph.VOICE -> {
                                 Icon(
                                     imageVector = Icons.Outlined.Mic,
-                                    contentDescription = "Mic",
+                                    contentDescription = stringResource(R.string.chat_mic),
                                     tint = actionTint,
                                 )
                             }
@@ -937,3 +948,35 @@ private const val CANCEL_RELEASE_ALPHA = 0.45f
 
 /** Locking only arms while the gesture stays clear of the cancel zone. */
 private const val LOCK_MIN_ALPHA = 0.7f
+
+private val COMPOSER_REASONING_LEVEL_LABELS: List<Pair<String, String>> =
+    listOf(
+        "none" to "None",
+        "minimal" to "Minimal",
+        "low" to "Low",
+        "medium" to "Med",
+        "high" to "High",
+        "xhigh" to "XHigh",
+        "max" to "Max",
+        "ultra" to "Ultra",
+    )
+
+internal fun composerReasoningMenuLevels(advertisedEfforts: List<String>?): List<Pair<String, String>> {
+    val allowed = normalizeAdvertisedReasoningEfforts(advertisedEfforts) ?: return COMPOSER_REASONING_LEVEL_LABELS
+    val allowedSet = allowed.toSet()
+    return COMPOSER_REASONING_LEVEL_LABELS.filter { (level, _) -> level in allowedSet }
+}
+
+internal fun checkedReasoningEffort(
+    requestedLevel: String?,
+    wireLevel: String?,
+    availableLevels: List<String>,
+): String? {
+    if (requestedLevel != null && availableLevels.any { it.equals(requestedLevel, ignoreCase = true) }) {
+        return requestedLevel
+    }
+    if (wireLevel != null && availableLevels.any { it.equals(wireLevel, ignoreCase = true) }) {
+        return wireLevel
+    }
+    return requestedLevel
+}

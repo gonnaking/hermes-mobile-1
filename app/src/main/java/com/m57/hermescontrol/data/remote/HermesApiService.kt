@@ -1,5 +1,6 @@
 package com.m57.hermescontrol.data.remote
 
+import com.m57.hermescontrol.data.local.DataScope
 import com.m57.hermescontrol.data.model.AchievementsResponse
 import com.m57.hermescontrol.data.model.ActionResponse
 import com.m57.hermescontrol.data.model.ActionStatusResponse
@@ -13,6 +14,9 @@ import com.m57.hermescontrol.data.model.AuxiliaryModelsResponse
 import com.m57.hermescontrol.data.model.BackupTriggerRequest
 import com.m57.hermescontrol.data.model.BulkDeleteRequest
 import com.m57.hermescontrol.data.model.BulkDeleteResponse
+import com.m57.hermescontrol.data.model.CancelHermesUpdateRequest
+import com.m57.hermescontrol.data.model.CancelUpdateResponse
+import com.m57.hermescontrol.data.model.ChatImageUploadResponse
 import com.m57.hermescontrol.data.model.CheckpointsResponse
 import com.m57.hermescontrol.data.model.ConfigSchemaResponse
 import com.m57.hermescontrol.data.model.ConfigUpdateRequest
@@ -80,6 +84,8 @@ import com.m57.hermescontrol.data.model.MemoryProviderSetupResponse
 import com.m57.hermescontrol.data.model.MemoryResetRequest
 import com.m57.hermescontrol.data.model.MemoryResetResponse
 import com.m57.hermescontrol.data.model.MemoryResponse
+import com.m57.hermescontrol.data.model.MessagingCatalogInstallRequest
+import com.m57.hermescontrol.data.model.MessagingCatalogInstallResponse
 import com.m57.hermescontrol.data.model.MessagingPlatformResponse
 import com.m57.hermescontrol.data.model.MessagingPlatformTestResult
 import com.m57.hermescontrol.data.model.MessagingPlatformUpdate
@@ -153,6 +159,7 @@ import com.m57.hermescontrol.data.model.ToolsetProviderSelectResponse
 import com.m57.hermescontrol.data.model.ToolsetToggleRequest
 import com.m57.hermescontrol.data.model.TtsSpeakRequest
 import com.m57.hermescontrol.data.model.TtsSpeakResponse
+import com.m57.hermescontrol.data.model.UpdateActiveWorkResponse
 import com.m57.hermescontrol.data.model.UpdateCheckResponse
 import com.m57.hermescontrol.data.model.UpdateCronJobRequest
 import com.m57.hermescontrol.data.model.UpdateProfileDescriptionRequest
@@ -179,6 +186,7 @@ import retrofit2.http.Part
 import retrofit2.http.Path
 import retrofit2.http.Query
 import retrofit2.http.Streaming
+import retrofit2.http.Tag
 
 interface HermesApiService : KanbanApiService {
     @GET("api/skills/content")
@@ -350,12 +358,14 @@ interface HermesApiService : KanbanApiService {
     suspend fun getAnalytics(
         @Query("days") days: Int,
         @Query("profile") profile: String? = null,
+        @Tag scope: DataScope? = null,
     ): Response<AnalyticsResponse>
 
     @GET("api/analytics/models")
     suspend fun getModelsAnalytics(
         @Query("days") days: Int,
         @Query("profile") profile: String? = null,
+        @Tag scope: DataScope? = null,
     ): Response<ModelsAnalyticsResponse>
 
     @GET("api/skills")
@@ -402,7 +412,9 @@ interface HermesApiService : KanbanApiService {
     ): Response<LockSkillResponse>
 
     @GET("api/cron/jobs")
-    suspend fun getCronJobs(): Response<List<CronJob>>
+    suspend fun getCronJobs(
+        @Query("profile") profile: String? = null,
+    ): Response<List<CronJob>>
 
     @POST("api/cron/jobs/{id}/pause")
     suspend fun pauseCronJob(
@@ -785,6 +797,13 @@ interface HermesApiService : KanbanApiService {
         @Body config: MessagingPlatformUpdate,
     ): Response<MessagingPlatformUpdateResponse>
 
+    /** Catalog install clones and resolves deps; call through [com.m57.hermescontrol.data.remote.ApiClient.messagingCatalogApi]. */
+    @POST("api/messaging/catalog/{name}/install")
+    suspend fun installMessagingCatalogPlatform(
+        @Path("name") name: String,
+        @Body body: MessagingCatalogInstallRequest = MessagingCatalogInstallRequest(),
+    ): Response<MessagingCatalogInstallResponse>
+
     @POST("api/messaging/platforms/{platform_id}/test")
     suspend fun testMessagingPlatform(
         @Path("platform_id") platformId: String,
@@ -929,6 +948,14 @@ interface HermesApiService : KanbanApiService {
     @POST("api/hermes/update")
     suspend fun updateHermes(): Response<ActionResponse>
 
+    @GET("api/hermes/update/active-work")
+    suspend fun getUpdateActiveWork(): Response<UpdateActiveWorkResponse>
+
+    @POST("api/hermes/update/cancel")
+    suspend fun cancelHermesUpdate(
+        @Body body: CancelHermesUpdateRequest = CancelHermesUpdateRequest(),
+    ): Response<CancelUpdateResponse>
+
     // ── Admin: Hermes update receipt (issue #958) ──
     // Returns the durable record of the last `hermes update` run. 404 when no
     // receipt exists yet (handled as "no info to show", not an error).
@@ -1015,6 +1042,22 @@ interface HermesApiService : KanbanApiService {
         @Body body: Map<String, String> = emptyMap(),
     ): Response<ActionResponse>
 
+    // ── Official Hermes Mobile connector (push notifications) ─────────
+    @GET("api/plugins/hermes-mobile-app-connector/setup")
+    suspend fun getMobileConnectorSetup(): Response<com.m57.hermescontrol.notification.push.ConnectorSetupResponse>
+
+    @GET("api/plugins/hermes-mobile-app-connector/pair")
+    suspend fun getMobileConnectorPairStatus():
+        Response<com.m57.hermescontrol.notification.push.ConnectorPairStatusResponse>
+
+    @POST("api/plugins/hermes-mobile-app-connector/pair")
+    suspend fun pairMobileConnector(
+        @Body body: com.m57.hermescontrol.notification.push.ConnectorPairRequest,
+    ): Response<com.m57.hermescontrol.notification.push.ConnectorPairResponse>
+
+    @DELETE("api/plugins/hermes-mobile-app-connector/pair")
+    suspend fun unpairMobileConnector(): Response<com.m57.hermescontrol.notification.push.ConnectorPairStatusResponse>
+
     // ── Admin: Backup download ────────────────────────────────────────
     // @Streaming: backups are 300+ MB — Retrofit's default buffering of
     // ResponseBody OOMs the app (observed crash with a 327MB archive).
@@ -1068,6 +1111,7 @@ interface HermesApiService : KanbanApiService {
     suspend fun getActionStatus(
         @Path("name") name: String,
         @Query("lines") lines: Int = 200,
+        @Query("action_id") actionId: String? = null,
     ): Response<ActionStatusResponse>
 
     // ── Managed Files ──────────────────────────────────────────────────
@@ -1097,6 +1141,13 @@ interface HermesApiService : KanbanApiService {
         @Part file: okhttp3.MultipartBody.Part,
     ): Response<ManagedFileActionResponse>
 
+    // `{"data_url", "filename"}` JSON, streamed by the caller so a large image never sits in memory.
+    @POST("api/chat/image-upload")
+    suspend fun uploadChatImage(
+        @Query("profile") profile: String?,
+        @Body body: okhttp3.RequestBody,
+    ): Response<ChatImageUploadResponse>
+
     @POST("api/files/mkdir")
     suspend fun createManagedDirectory(
         @Body body: ManagedDirectoryCreate,
@@ -1116,6 +1167,9 @@ interface HermesApiService : KanbanApiService {
     suspend fun transcribeAudio(
         @Body body: AudioTranscriptionRequest,
     ): Response<AudioTranscriptionResponse>
+
+    @POST("api/auth/ws-ticket")
+    suspend fun mintSpeechTicket(): Response<com.m57.hermescontrol.data.ws.WsTicketResponse>
 
     @POST("api/audio/speak")
     suspend fun speakText(

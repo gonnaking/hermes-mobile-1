@@ -7,6 +7,7 @@ import com.m57.hermescontrol.data.model.ModelInfoResponse
 import com.m57.hermescontrol.data.model.ModelProvider
 import com.m57.hermescontrol.data.model.PinnedModel
 import com.m57.hermescontrol.data.model.mergedWithCanonical
+import com.m57.hermescontrol.data.model.normalizedReasoningEfforts
 import com.m57.hermescontrol.data.model.reasoningSupport
 import com.m57.hermescontrol.data.remote.ApiClient
 import com.m57.hermescontrol.data.remote.NetworkResult
@@ -88,7 +89,6 @@ class ChatModelSwitchDelegate(
     private val wsSend: (params: ConfigSetParams, onSent: ((String) -> Unit)?) -> Unit,
     private val trackRequest: (id: String, method: String) -> Unit,
     private val addAssistantMessage: (text: String) -> Unit,
-    private val handleSlashCommand: (command: String) -> Unit,
     private val fetchContextUsage: () -> Unit,
     private val onModelSwitchInitiated: () -> Unit = {},
     private val dataScopeFlow: StateFlow<DataScope?> = AuthManager.dataScopeFlow,
@@ -338,7 +338,9 @@ class ChatModelSwitchDelegate(
         }
         onModelSwitchInitiated()
         syncCurrentModelCapabilities()
-        handleSlashCommand("/model $model --provider $provider --session")
+        // A picker selection is not a typed command: switch directly, without a
+        // "/model ..." bubble in the chat or a local transcript row (as on Desktop).
+        handleModelSwitch("/model $model --provider $provider --session")
     }
 
     /**
@@ -547,7 +549,7 @@ class ChatModelSwitchDelegate(
         scope.launch(ioDispatcher) {
             val value =
                 try {
-                    parseDaybreakConfigValue(getRequest(ConfigGetParams(key = DAYBREAK_CONFIG_KEY))?.toAny())
+                    parseDaybreakConfigValue(getRequest(ConfigGetParams(key = DAYBREAK_CONFIG_KEY)).toAny())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -590,7 +592,7 @@ class ChatModelSwitchDelegate(
                                 value = on.toString(),
                             ),
                         )
-                    val responseMap = result?.toAny() as? Map<*, *>
+                    val responseMap = result.toAny() as? Map<*, *>
                     val saved = parseDaybreakConfigValue(responseMap)
                     if (saved == null || responseMap?.get("key") != DAYBREAK_CONFIG_KEY) {
                         throw IllegalStateException("Invalid daybreak config.set response")
@@ -737,6 +739,8 @@ class ChatModelSwitchDelegate(
             val caps = uiState.value.currentModelCapabilities
             if (caps?.reasoningSupport == false) return
             if (level == "none" && caps?.can_disable_reasoning == false) return
+            val allowedEfforts = caps?.normalizedReasoningEfforts
+            if (allowedEfforts != null && level.trim().lowercase() !in allowedEfforts) return
         }
 
         val opSeq = ++reasoningOpSequence

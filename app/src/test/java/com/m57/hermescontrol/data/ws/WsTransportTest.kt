@@ -2,9 +2,15 @@ package com.m57.hermescontrol.data.ws
 
 import android.util.Log
 import com.m57.hermescontrol.data.local.AuthManager
+import com.m57.hermescontrol.data.local.DataScope
+import com.m57.hermescontrol.data.remote.NativeRequestOwner
+import com.m57.hermescontrol.data.remote.NativeSessionStore
+import com.m57.hermescontrol.data.remote.NativeTokens
 import com.m57.hermescontrol.data.remote.NetworkMonitor
+import com.m57.hermescontrol.data.remote.ServerEndpoint
 import com.m57.hermescontrol.data.session.ActiveSessionHolder
 import com.m57.hermescontrol.data.ws.contract.SessionEventsSinceResult
+import com.m57.hermescontrol.profilelock.FakeSharedPreferences
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -15,6 +21,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,11 +34,13 @@ import okhttp3.WebSocket
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -153,6 +162,27 @@ class WsTransportTest {
         ActiveSessionHolder.clear()
         unmockkAll()
     }
+
+    @Test
+    fun drainToleratesLastHandshakeCompletingDuringSnapshot() =
+        runTest {
+            val transport = Fixture(this, testJson).transport
+            val handshake = Job()
+            val tracked = ConcurrentHashMap.newKeySet<Job>().apply { add(handshake) }
+            handshake.invokeOnCompletion { tracked.remove(handshake) }
+            val jobs =
+                object : AbstractSet<Job>() {
+                    // Finish the job between the size read and iterator creation, as in CI.
+                    override val size: Int get() = tracked.size.also { handshake.complete() }
+
+                    override fun iterator(): Iterator<Job> = tracked.iterator()
+                }
+
+            transport.awaitOpenSocketIdleForTest(jobs)
+
+            assertTrue(handshake.isCompleted)
+            assertTrue(tracked.isEmpty())
+        }
 
     @Test
     fun sendAcceptCallbackRunsUnderOutboundLockAfterSocketAccept() =
@@ -287,6 +317,25 @@ class WsTransportTest {
             verify(exactly = 0) { staleSocket.send(any<String>()) }
             assertEquals(currentSocket, fixture.transport.webSocketForTest)
             assertEquals(1, fixture.transport.messageQueueForTest.size)
+        }
+
+    @Test
+    fun incomingFrameFromPreviousSignInIsNotParsedBeforeSocketClose() =
+        runTest {
+            val fixture = Fixture(this, testJson)
+            val original = DataScope("gateway", "https://example.test", "default", 1)
+            val socket = mockk<WebSocket>()
+            fixture.transport.connectionGenerationForTest.set(1)
+            fixture.transport.webSocketForTest = socket
+            val listener = fixture.transport.createListenerForTest(1, original)
+
+            every { AuthManager.currentDataScope() } returns original.copy(inMemoryAuthGeneration = 2L)
+            listener.onMessage(socket, "old sign-in frame")
+            assertTrue(fixture.rawMessages.isEmpty())
+
+            every { AuthManager.currentDataScope() } returns original
+            listener.onMessage(socket, "current frame")
+            assertEquals(listOf("current frame"), fixture.rawMessages)
         }
 
     @Test
@@ -583,6 +632,31 @@ class WsTransportTest {
         }
 
     @Test
+    fun wsTicketRequestIsPinnedToItsOwnerScope() {
+        NativeSessionStore.initialize(FakeSharedPreferences())
+        try {
+            val endpoint = ServerEndpoint.parseForBuild("https://example.test/hermes")
+            val owner = DataScope("connection-a", endpoint.baseUrl.toString().trimEnd('/'), "default")
+            NativeSessionStore.install(
+                owner.connectionProfileId,
+                endpoint.baseUrl,
+                NativeTokens("access", "refresh", "oidc"),
+            )
+
+            val nativeOwner = buildWsTicketRequest(owner, endpoint).tag(NativeRequestOwner::class.java)
+
+            assertEquals(owner, nativeOwner?.scope)
+            assertNotNull("lineage keeps 401 refresh-and-retry available", nativeOwner?.sessionLineage)
+            assertEquals(
+                "https://example.test/hermes/api/auth/ws-ticket",
+                buildWsTicketRequest(owner, endpoint).url.toString(),
+            )
+        } finally {
+            NativeSessionStore.initialize(FakeSharedPreferences())
+        }
+    }
+
+    @Test
     fun awaitOpenSocketIdleWaitsForInFlightHandshakeToFinish() {
         val entered = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
@@ -595,6 +669,7 @@ class WsTransportTest {
             finished.set(true)
             throw IllegalStateException("store uninitialized")
         }
+        every { AuthManager.currentDataScope() } returns null
         // Own the handshake's failure path: the unmocked AuthManager throws after the latch, and that
         // must not reach the JVM-wide handler where a later runTest would report it.
         val scope =

@@ -7,6 +7,8 @@ import kotlinx.serialization.Serializable
 
 @Serializable data object AuthLoginScreen : NavKey
 
+@Serializable data object AddGatewayScreen : NavKey
+
 @Serializable data object ChatScreen : NavKey
 
 @Serializable data object SettingsScreen : NavKey
@@ -90,11 +92,19 @@ import kotlinx.serialization.Serializable
 
 @Serializable data object SettingsAppearance : NavKey
 
+@Serializable data object PetScreen : NavKey
+
+@Serializable data object PetGalleryScreen : NavKey
+
 @Serializable data object SettingsLanguage : NavKey
 
 @Serializable data object SettingsChat : NavKey
 
 @Serializable data object SettingsBehavior : NavKey
+
+@Serializable data object SettingsNotifications : NavKey
+
+@Serializable data object SettingsSecurity : NavKey
 
 @Serializable data object SettingsVault : NavKey
 
@@ -103,3 +113,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object ConnectionsScreen : NavKey
 
 @Serializable data object ClientCertificatesScreen : NavKey
+
+// ── Petdex (issue #2005) ───────────────────────────────────────────────
+
+@Serializable data object PetCreateScreen : NavKey

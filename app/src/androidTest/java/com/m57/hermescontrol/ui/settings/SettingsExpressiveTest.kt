@@ -4,7 +4,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
@@ -51,10 +51,12 @@ class SettingsExpressiveTest {
                 val unlocked = settingsRows(SettingsUiState(), profileLocked = false)
                 val locked = settingsRows(SettingsUiState(), profileLocked = true)
                 // Keep this check tied to the production row builder, not a preview fixture.
-                assertEquals(7, unlocked.size)
+                // Unlocked: Connection, Security, Vault, Appearance, Chat, Notifications, General, About (8)
+                // Locked hides Connection (index 0) and Vault (index 2).
+                assertEquals(8, unlocked.size)
                 assertEquals(
                     unlocked
-                        .filterIndexed { index, _ -> index != 0 && index != 5 }
+                        .filterIndexed { index, _ -> index != 0 && index != 2 }
                         .map { it.label },
                     locked.map { it.label },
                 )

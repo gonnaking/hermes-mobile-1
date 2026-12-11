@@ -125,7 +125,12 @@ object EventParser {
             }
 
             "message.interim" -> {
-                WsEvent.MessageInterim(sessionId, payload?.let { segmentStampOf(it["turn_id"], it["segment"], null) })
+                WsEvent.MessageInterim(
+                    sessionId = sessionId,
+                    stamp = payload?.let { segmentStampOf(it["turn_id"], it["segment"], null) },
+                    text = payload?.get("text") as? String ?: "",
+                    alreadyStreamed = payload?.get("already_streamed") as? Boolean ?: false,
+                )
             }
 
             "thinking.delta" -> {
@@ -157,6 +162,8 @@ object EventParser {
                     reasoning,
                     rawPayload = payload,
                     completionId = completionId,
+                    paused = payload?.get("paused") == true,
+                    admissionId = payload?.get("admission_id") as? String,
                 )
             }
 
@@ -332,11 +339,53 @@ object EventParser {
                 WsEvent.BackgroundComplete(payload)
             }
 
-            // Change events (issue #784): gateway watches on-disk signatures
-            // and broadcasts these so screens can refresh on change. pet.changed
-            // intentionally absent — mobile has no pet feature.
-            "cron.changed", "sessions.changed", "platforms.changed", "pairing.changed", "projects.changed" -> {
+            // Change events (issue #784, #2005): gateway watches on-disk signatures
+            // and broadcasts these so screens can refresh on change.
+            "cron.changed",
+            "sessions.changed",
+            "platforms.changed",
+            "pairing.changed",
+            "projects.changed",
+            "pet.changed",
+            -> {
                 WsEvent.ChangeEvent(eventType, payload)
+            }
+
+            "pet.generate.progress" -> {
+                val token = payload?.get("token") as? String ?: ""
+                val count = payload?.get("count").asFlexibleInt() ?: 0
+                val index = payload?.get("index").asFlexibleInt()
+                val dataUri =
+                    (payload?.get("dataUri") as? String)
+                        ?: (payload?.get("data_uri") as? String)
+                WsEvent.PetGenerateProgress(
+                    token = token,
+                    count = count,
+                    index = index,
+                    dataUri = dataUri,
+                )
+            }
+
+            "pet.hatch.progress" -> {
+                val event = payload?.get("event") as? String ?: ""
+                val detail = payload?.get("detail") as? String
+                val state = payload?.get("state") as? String
+                val done = payload?.get("done").asFlexibleInt()
+                val total = payload?.get("total").asFlexibleInt()
+                WsEvent.PetHatchProgress(
+                    event = event,
+                    detail = detail,
+                    state = state,
+                    done = done,
+                    total = total,
+                )
+            }
+
+            "groups.changed" -> {
+                WsEvent.GroupsChanged(
+                    roomIds = (payload?.get("room_ids") as? List<*>)?.filterIsInstance<String>(),
+                    broadcastId = (payload?.get("broadcast_id") as? String)?.takeIf { it.isNotEmpty() },
+                )
             }
 
             "review.summary" -> {
@@ -410,12 +459,16 @@ object EventParser {
             }
 
             "approval.request" -> {
+                // A folder/site request without a path/host (or an unknown kind) is refused: no card.
+                val kindFields = payload?.let(::parseApprovalKindFields)
+                if (payload != null && kindFields == null) return WsEvent.Unknown(rawJson)
                 val command = payload?.get("command") as? String
                 val description = payload?.get("description") as? String
 
                 @Suppress("UNCHECKED_CAST")
                 val patternKeys = (payload?.get("pattern_keys") as? List<*>)?.filterIsInstance<String>()
-                val requestId = payload?.get("request_id") as? String
+                // The canonical owner names the prompt `prompt_id`; it is the id `approval.respond` echoes.
+                val requestId = (payload?.get("request_id") ?: payload?.get("prompt_id")) as? String
 
                 @Suppress("UNCHECKED_CAST")
                 val rawChoices = (payload?.get("choices") as? List<*>)?.filterIsInstance<String>()
@@ -448,7 +501,21 @@ object EventParser {
                     choices,
                     allowPermanent,
                     smartDenied,
+                    kind = kindFields?.kind ?: ApprovalKind.COMMAND,
+                    path = kindFields?.path,
+                    access = kindFields?.access,
+                    host = kindFields?.host,
+                    label = kindFields?.label,
+                    risk = kindFields?.risk,
                 )
+            }
+
+            "approval.settled" -> {
+                val requestId =
+                    payload?.get("prompt_id") as? String
+                        ?: payload?.get("request_id") as? String
+                        ?: ""
+                WsEvent.ServerRequestCancelled(requestId, "approval", "settled", sessionId)
             }
 
             "sudo.request" -> {
@@ -550,10 +617,52 @@ object EventParser {
                 WsEvent.Unknown(rawJson)
             }
 
+            "plugin.card" -> {
+                parsePluginCard(payload, sessionId, rawJson)
+            }
+
             else -> {
                 Log.w(TAG, "Unknown event type: $eventType")
                 WsEvent.Unknown(rawJson)
             }
         }
     }
+
+    private fun parsePluginCard(
+        payload: Map<String, Any?>?,
+        sessionId: String?,
+        rawJson: String,
+    ): WsEvent {
+        val pluginId = (payload?.get("plugin_id") as? String)?.trim().orEmpty()
+        val cardId = (payload?.get("card_id") as? String)?.trim().orEmpty()
+        val text = payload?.get("text") as? String
+        if (pluginId.isEmpty() || cardId.isEmpty() || text.isNullOrBlank()) {
+            return WsEvent.Unknown(rawJson)
+        }
+        val directive = payload["directive"] as? Map<*, *>
+        val directiveName = (directive?.get("name") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val directiveAttrs =
+            (directive?.get("attrs") as? Map<*, *>)
+                ?.mapNotNull { (key, value) ->
+                    val name = key as? String ?: return@mapNotNull null
+                    val attr = value as? String ?: return@mapNotNull null
+                    name to attr
+                }?.toMap()
+                .orEmpty()
+        return WsEvent.PluginCard(
+            sessionId = sessionId,
+            pluginId = pluginId,
+            cardId = cardId,
+            text = text,
+            directiveName = directiveName,
+            directiveAttrs = directiveAttrs,
+        )
+    }
+
+    private fun Any?.asFlexibleInt(): Int? =
+        when (this) {
+            is Number -> toInt()
+            is String -> trim().toIntOrNull()
+            else -> null
+        }
 }

@@ -30,8 +30,9 @@ import com.m57.hermescontrol.PendingNewChatNavigation
 import com.m57.hermescontrol.R
 import com.m57.hermescontrol.data.local.AuthManager
 import com.m57.hermescontrol.data.ws.ConnectionStatus
+import com.m57.hermescontrol.notification.DetachedReplyAdmissions
 import com.m57.hermescontrol.notification.ReplyNotificationTracker
-import com.m57.hermescontrol.notification.correlationScopeId
+import com.m57.hermescontrol.notification.replyNotificationScopeId
 import com.m57.hermescontrol.ui.chat.ChatMessage
 import com.m57.hermescontrol.ui.chat.ChatViewModel
 import com.m57.hermescontrol.ui.chat.ClarifyUi
@@ -103,7 +104,7 @@ fun ChatLifecycleEffects(
         if (request?.scope != null && request.scope != AuthManager.currentDataScope()) return@LaunchedEffect
         val target = request?.sessionId ?: sessionId
         if (!target.isNullOrBlank()) {
-            viewModel.switchSession(target)
+            viewModel.switchSession(target, readOnly = request?.readOnly == true)
         }
         if (request?.scrollToBottom == true) {
             scrollController.jumpToBottom(animated = false)
@@ -147,8 +148,18 @@ fun ChatLifecycleEffects(
                 }
             }.distinctUntilChanged()
                 .collect { visibleAssistantMsgs ->
-                    val scopeId = correlationScopeId()
+                    val owner = AuthManager.currentDataScope()
+                    val scopeId = owner?.let(::replyNotificationScopeId)
                     for (msg in visibleAssistantMsgs) {
+                        if (owner != null && currentSessionId != null) {
+                            msg.completionId?.let {
+                                DetachedReplyAdmissions.process.markVisible(
+                                    owner,
+                                    currentSessionId,
+                                    it,
+                                )
+                            }
+                        }
                         ReplyNotificationTracker.onMessageVisible(
                             context = context,
                             scopeId = scopeId,

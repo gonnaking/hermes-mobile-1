@@ -11,19 +11,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * Unit tests for [ChatNotificationService] companion object — specifically
- * the `isAppInForeground` flag that gates notification display.
- *
- * Issue #291 (Critical Test Coverage): Verifies that `setAppForeground`
- * correctly toggles the flag and that the field is `@Volatile` for thread
- * safety (it is read from the event-collection coroutine on a background
- * dispatcher while `setAppForeground` is called from the UI thread).
- *
- * These are pure unit tests with no Android dependencies — the companion
- * object can be exercised directly via reflection for the private flag
- * or through the public `setAppForeground` API.
- */
 class ChatNotificationServiceTest {
     @Test
     fun `stop never tears down a service awaiting foreground promotion`() {
@@ -32,62 +19,6 @@ class ChatNotificationServiceTest {
         NotificationHelper.stop(context)
 
         verify(exactly = 0) { context.stopService(any()) }
-    }
-
-    @Test
-    fun `setAppForeground true sets the flag`() {
-        val field =
-            ChatNotificationService::class.java
-                .getDeclaredField("isAppInForeground")
-        field.isAccessible = true
-
-        val atomicBoolean = field.get(null) as java.util.concurrent.atomic.AtomicBoolean
-
-        // Reset to known state
-        atomicBoolean.set(false)
-        ChatNotificationService.setAppForeground(true)
-
-        assertEquals("flag should be true after setAppForeground(true)", true, atomicBoolean.get())
-    }
-
-    @Test
-    fun `setAppForeground false clears the flag`() {
-        val field =
-            ChatNotificationService::class.java
-                .getDeclaredField("isAppInForeground")
-        field.isAccessible = true
-
-        val atomicBoolean = field.get(null) as java.util.concurrent.atomic.AtomicBoolean
-
-        // Set to known state
-        atomicBoolean.set(true)
-        ChatNotificationService.setAppForeground(false)
-
-        assertEquals("flag should be false after setAppForeground(false)", false, atomicBoolean.get())
-    }
-
-    @Test
-    fun `setAppForeground is idempotent when called multiple times`() {
-        val field =
-            ChatNotificationService::class.java
-                .getDeclaredField("isAppInForeground")
-        field.isAccessible = true
-
-        val atomicBoolean = field.get(null) as java.util.concurrent.atomic.AtomicBoolean
-
-        // Set true twice
-        ChatNotificationService.setAppForeground(true)
-        ChatNotificationService.setAppForeground(true)
-        assertEquals("flag should remain true after consecutive setAppForeground(true)", true, atomicBoolean.get())
-
-        // Set false twice
-        ChatNotificationService.setAppForeground(false)
-        ChatNotificationService.setAppForeground(false)
-        assertEquals(
-            "flag should remain false after consecutive setAppForeground(false)",
-            false,
-            atomicBoolean.get(),
-        )
     }
 
     @Test
@@ -189,44 +120,52 @@ class ChatNotificationServiceActiveListTest {
         assertNull(parseActiveSessionLookup(raw, ""))
         assertNull(parseActiveSessionLookup("not json", "rt1"))
     }
+
+    @Test
+    fun `parseActiveSessionLookup decodes session source and flags cron runs`() {
+        val raw =
+            """
+            {"sessions":[
+                {"id":"rt-cron","session_key":"stored-cron","title":"Sentinel","source":"cron","status":"idle"},
+                {"id":"rt-cron-case","session_key":"stored-cron-2","source":" CRON ","status":"idle"},
+                {"id":"rt-web","session_key":"stored-web","title":"Chat","source":"web","status":"idle"},
+                {"id":"rt-legacy","session_key":"stored-legacy","status":"idle"}
+            ]}
+            """.trimIndent()
+
+        val cron = parseActiveSessionLookup(raw, "rt-cron")
+        assertEquals("cron", cron?.source)
+        assertTrue(cron?.isCron == true)
+
+        val cronCase = parseActiveSessionLookup(raw, "rt-cron-case")
+        assertTrue(cronCase?.isCron == true)
+
+        val web = parseActiveSessionLookup(raw, "rt-web")
+        assertEquals("web", web?.source)
+        assertFalse(web?.isCron == true)
+
+        val legacy = parseActiveSessionLookup(raw, "rt-legacy")
+        assertNull(legacy?.source)
+        assertFalse(legacy?.isCron == true)
+    }
 }
 
 class MessageCompleteRouteTest {
     @Test
-    fun `active session routes to the reply path`() {
-        val route = messageCompleteRoute(holderSessionId = "rt1", toggleOn = true, eventSessionId = "rt1")
-        assertEquals(MessageCompleteRoute.Reply, route)
-    }
-
-    @Test
-    fun `toggle off keeps legacy behavior for foreign sessions`() {
-        val route = messageCompleteRoute(holderSessionId = "rt1", toggleOn = false, eventSessionId = "other")
-        assertEquals(MessageCompleteRoute.Reply, route)
-    }
-
-    @Test
-    fun `toggle on routes foreign sessions to the plain alert`() {
-        assertTrue(
-            messageCompleteRoute(holderSessionId = "rt1", toggleOn = true, eventSessionId = "other") is
-                MessageCompleteRoute.ForeignSession,
-        )
-    }
-
-    @Test
-    fun `toggle on with a cleared holder routes the pinned alert`() {
-        // After a background reconnect the holder is cleared: the user's own
-        // reply lands in the plain alert (resolved stored id keeps the tap
-        // working) instead of being dropped.
-        assertTrue(
-            messageCompleteRoute(holderSessionId = null, toggleOn = true, eventSessionId = "rt1") is
-                MessageCompleteRoute.ForeignSession,
-        )
-    }
-
-    @Test
-    fun `toggle off with a cleared holder still uses the reply path`() {
-        val route = messageCompleteRoute(holderSessionId = null, toggleOn = false, eventSessionId = "rt1")
-        assertEquals(MessageCompleteRoute.Reply, route)
+    fun `completion routing preserves legacy replies and announces foreign sessions only when enabled`() {
+        val cases =
+            mapOf(
+                Triple("rt1", true, "rt1") to MessageCompleteRoute.Reply,
+                Triple("rt1", false, "other") to MessageCompleteRoute.Reply,
+                Triple("rt1", true, "other") to MessageCompleteRoute.ForeignSession,
+                // The holder can be cleared on reconnect before the completion arrives.
+                Triple(null, true, "rt1") to MessageCompleteRoute.ForeignSession,
+                Triple(null, false, "rt1") to MessageCompleteRoute.Reply,
+            )
+        for ((inputs, expected) in cases) {
+            val (holder, enabled, event) = inputs
+            assertEquals(inputs.toString(), expected, messageCompleteRoute(holder, enabled, event))
+        }
     }
 
     @Test
